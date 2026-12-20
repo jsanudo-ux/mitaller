@@ -1,8 +1,8 @@
-/* Mi Taller V1.0 — PWA personal de mantenimiento de vehículos.
-   Datos solo en este dispositivo (IndexedDB). Sin servidores, sin cuentas. */
+/* Mi Taller — PWA personal de mantenimiento de vehículos.
+   Datos locales (IndexedDB) y sincronización opcional privada (Firebase). */
 'use strict';
-const APP_VERSION = '1.1.0';
-const APP_LABEL = 'V1.1';
+const APP_VERSION = '1.2.0';
+const APP_LABEL = 'V1.2';
 const SCHEMA = 2;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
 
@@ -68,7 +68,7 @@ const get = (n, k) => P(store(n).get(k));
 const byIndex = (n, i, v) => P(store(n).index(i).getAll(v));
 async function getMeta(k, def = null) { const r = await get('meta', k); return r ? r.v : def; }
 async function setMeta(k, v) { await P(store('meta', 'readwrite').put({ k, v })); }
-async function markChanged() { await setMeta('cambios', (await getMeta('cambios', 0)) + 1); }
+async function markChanged() { await setMeta('cambios', (await getMeta('cambios', 0)) + 1); cloudChanged(); }
 
 /* ---------- Estado ---------- */
 const S = { tab: 'inicio', vehiculo: null, items: [], filtroAnio: null, filtroTaller: '', q: '' };
@@ -124,10 +124,11 @@ async function vInicio() {
         <img src="icons/icon-192.png" width="88" height="88" style="border-radius:20px" alt="">
         <h2 style="margin-top:16px">Bienvenido a Mi Taller</h2>
         <p class="sub">El historial de tu coche, siempre contigo.</p>
+        <div class="mt">${cloudCard()}</div>
         <button class="btn primary mt" id="b-imp">Importar historial (ZIP)</button>
         <button class="btn ghost mt" id="b-new">Empezar sin historial</button>
       </div>`;
-    $('#b-imp').onclick = () => pickZip();
+    bindCloudCard(); $('#b-imp').onclick = () => pickZip();
     $('#b-new').onclick = () => openForm();
     return;
   }
@@ -148,11 +149,12 @@ async function vInicio() {
       <div class="card pad stat"><div class="l">Gasto ${k.year}</div><div class="v num">${eur(k.anio)}</div></div>
     </div>
     ${homeExtrasHTML()}
+    ${cloudCard()}
     <h2>Últimas intervenciones</h2>
     <div class="card"><ul class="list">${ult.map(rowHTML).join('') || '<li class="empty">Sin intervenciones</li>'}</ul></div>
     <button class="btn primary mt" id="b-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir mantenimiento</button>
     <p class="sub version" style="text-align:center;margin-top:18px;font-size:12px">Mi Taller ${APP_LABEL} · ${APP_VERSION}</p>`;
-  bindRows(v); bindHomeExtras();
+  bindRows(v); bindHomeExtras(); bindCloudCard();
   $('#b-add').onclick = () => go('anadir');
   if ($('#b-copia')) $('#b-copia').onclick = () => doBackup();
 }
@@ -284,12 +286,12 @@ async function openDetail(id) {
   });
   $('#d-del').onclick = async () => {
     if (!await confirmBox('¿Eliminar esta intervención?', `${esc(fdate(x.fecha))} · ${esc(x.descripcion || '')} · ${eur(x.importe)}<br>También se eliminarán ${docs.length} documento(s). Esta acción no se puede deshacer.`, 'Eliminar', true)) return;
-    const tx = db.transaction(['intervenciones', 'documentos'], 'readwrite');
+    const tx = db.transaction(['intervenciones', 'documentos','meta'], 'readwrite'); syncedMeta(tx);
     tx.objectStore('intervenciones').delete(id); docs.forEach(d => tx.objectStore('documentos').delete(d.id));
     await txDone(tx); await markChanged(); await load(); closeSheet(); go(S.tab); toast('Intervención eliminada');
   };
 }
-function closeSheet() { const sh = $('#sheet'); sh.classList.add('hidden'); sh.innerHTML = ''; }
+function closeSheet() { const sh = $('#sheet'); sh.classList.add('hidden'); sh.innerHTML = ''; if(C.session&&['pending','offline','idle'].includes(C.status))cloudSchedule(); }
 
 /* ---------- Visor (imágenes con zoom · PDF con todas sus páginas) ---------- */
 function openViewer(docs, idx) {
@@ -461,19 +463,20 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
     if (Number.isNaN(km) || (km != null && km < 0)) return toast('Kilometraje no válido');
     if (importe == null || Number.isNaN(importe) || importe < 0) return toast('Indica un importe válido');
     $('#f-save').disabled = true;
-    if (!S.vehiculo) { S.vehiculo = { id: uuid(), nombre: 'Mi coche' }; await P(store('vehiculos', 'readwrite').put(S.vehiculo)); }
+    const newCar=!S.vehiculo; if(newCar)S.vehiculo={id:uuid(),nombre:'Mi coche'};
     const now = new Date().toISOString();
     const rec = Object.assign({}, x, { id: x.id || uuid(), vehiculo_id: x.vehiculo_id || S.vehiculo.id, fecha, km: km == null ? null : Math.round(km),
       taller: (fd.get('taller') || '').trim() || null, descripcion: (fd.get('descripcion') || '').trim(), importe: round2(importe),
       categoria: fd.get('categoria') || null, observaciones: (fd.get('observaciones') || '').trim() || null, creado: x.creado || now, modificado: now });
-    const tx = db.transaction(['intervenciones', 'documentos'], 'readwrite');
+    const tx = db.transaction(['vehiculos','intervenciones', 'documentos','meta'], 'readwrite'); syncedMeta(tx);
+    if(newCar)tx.objectStore('vehiculos').add(S.vehiculo);
     tx.objectStore('intervenciones').put(rec);
     // R1 (incidencia 001): los documentos existentes NO se vuelven a escribir nunca al editar.
     // Reescribir un Blob leído de IndexedDB puede invalidar su contenido en Safari/iOS.
     removed.forEach(d => tx.objectStore('documentos').delete(d.id));
     const maxPag = keep.reduce((m, d) => Math.max(m, d.pagina || 0), 0);
     pending.forEach((d, i) => tx.objectStore('documentos').add(Object.assign(d, { id: uuid(), intervencion_id: rec.id, pagina: maxPag + i + 1, creado: now })));
-    try { await txDone(tx); } catch (err) { $('#f-save').disabled = false; return toast('Error al guardar: ' + err.message, 4000); }
+    try { await txDone(tx); } catch (err) { if(newCar)S.vehiculo=null; $('#f-save').disabled = false; return toast('Error al guardar: ' + err.message, 4000); }
     await markChanged(); await load(); closeSheet();
     if (edit) { go(S.tab); openDetail(rec.id); } else go(S.tab === 'anadir' ? 'inicio' : S.tab);
     toast(edit ? 'Cambios guardados' : 'Mantenimiento guardado');
@@ -528,6 +531,7 @@ async function vCopia() {
   const persist = navigator.storage?.persisted ? await navigator.storage.persisted() : null;
   const nd = Object.values(S.docCount).reduce((a, b) => a + b, 0); const ne = (await all('extra_docs')).length;
   $('#view').innerHTML = `<h1>Copia</h1>
+    ${cloudCard()}
     <div class="card pad"><dl class="kv"><dt>Intervenciones</dt><dd class="num">${S.items.length}</dd><dt>Facturas</dt><dd class="num">${nd}</dd><dt>Otros documentos</dt><dd class="num">${ne}</dd>
       <dt>Última copia</dt><dd>${bs.ultima ? fdate(bs.ultima.slice(0, 10)) : 'Nunca'}</dd><dt>Cambios sin copia</dt><dd class="num">${bs.cambios}</dd>
       ${est ? `<dt>Espacio usado</dt><dd class="num">${(est.usage / 1048576).toFixed(1).replace('.', ',')} MB</dd>` : ''}
@@ -540,10 +544,13 @@ async function vCopia() {
     <h2>Restaurar o importar</h2>
     <button class="btn ghost" id="c-rs">Elegir archivo ZIP…</button>
     <p class="sub" style="margin:8px 4px">Sirve para una copia de Mi Taller o para el historial migrado. Se verifica antes de tocar nada y no crea duplicados.</p>
-    <p class="sub version" id="ver" style="margin:28px 4px 0;text-align:center">Mi Taller ${APP_LABEL}<br>versión ${APP_VERSION} · Datos guardados solo en este dispositivo</p>`;
+    <button class="btn ghost mt hidden" id="c-recovery">Exportar copia de recuperación</button>
+    <p class="sub version" id="ver" style="margin:28px 4px 0;text-align:center">Mi Taller ${APP_LABEL}<br>versión ${APP_VERSION} · Datos locales y sincronización opcional</p>`;
+  bindCloudCard();
   $('#c-bk').onclick = () => doBackup();
   $('#c-rs').onclick = () => pickZip();
   $('#c-dg').onclick = () => openDiagnostico();
+  if(await getMeta('cloud_recovery',null)){const b=$('#c-recovery');if(b){b.classList.remove('hidden');b.onclick=exportCloudRecovery;}}
 }
 
 /* --- Diagnóstico de documentos: ESTRICTAMENTE DE SOLO LECTURA (no escribe en IndexedDB) --- */
@@ -627,7 +634,7 @@ async function buildBackup(permitirIncompleta = false) {
   const zip = new JSZip(); const hashes = {}; const fallos = [];
   const add = async (path, bytes) => { zip.file(path, bytes, { binary: true }); hashes[path] = await sha256(bytes); };
   const readTx = db.transaction(['vehiculos','intervenciones','documentos','extras','extra_docs','meta'],'readonly');
-  const [vehiculos,its,docs,extras,extraDocs,lineas] = await Promise.all(['vehiculos','intervenciones','documentos','extras','extra_docs'].map(n=>P(readTx.objectStore(n).getAll())).concat(P(readTx.objectStore('meta').get('lineas_originales'))));
+  const [vehiculos,its,docs,extras,extraDocs,lineas,syncStamp] = await Promise.all(['vehiculos','intervenciones','documentos','extras','extra_docs'].map(n=>P(readTx.objectStore(n).getAll())).concat(P(readTx.objectStore('meta').get('lineas_originales')),P(readTx.objectStore('meta').get('sync_stamp'))));
   const itsById = Object.fromEntries(its.map(i => [i.id, i]));
   const vOut = [];
   for (const v of vehiculos) { const o = { ...v }; delete o.foto_blob; delete o.foto_data; delete o.foto; const fb = vehFoto(v);
@@ -654,7 +661,7 @@ async function buildBackup(permitirIncompleta = false) {
   const manifest = { app: 'Mi Taller', schema_version: SCHEMA, app_version: APP_VERSION, incompleta: fallos.length > 0, documentos_omitidos: fallos.length,
     recuentos: { intervenciones: its.length, documentos: data.documentos.length, extras:extras.length, documentos_extra:data.documentos_extra.length }, total: round2(its.reduce((s, x) => s + (x.importe || 0), 0)), archivos: hashes };
   zip.file('manifest.json', JSON.stringify(manifest, null, 1));
-  return { blob: await zip.generateAsync({ type: 'blob', compression: 'STORE' }), manifest, fallos };
+  return { blob: await zip.generateAsync({ type: 'blob', compression: 'STORE' }), manifest, fallos, syncStamp:syncStamp?.v||null };
 }
 async function doBackup() {
   toast('Preparando copia…', 60000);
@@ -757,7 +764,7 @@ async function importZip(file) {
     const curD=replace?[]:await all('documentos');
     const cambiosPrev = await getMeta('cambios', 0);
     const stores = ['vehiculos', 'intervenciones', 'documentos', 'meta', ...EXTRAS];
-    const tx = db.transaction(stores, 'readwrite'); const st = n => tx.objectStore(n);
+    const tx = db.transaction(stores, 'readwrite'); const st = n => tx.objectStore(n); syncedMeta(tx);
     if (replace) { st('vehiculos').clear(); st('intervenciones').clear(); st('documentos').clear(); EXTRAS.forEach(n=>st(n).clear()); st('meta').delete('lineas_originales'); }
     vehs.forEach(v => { if (replace || !curV.some(c => c.id === v.id)) st('vehiculos').put(v); });
     let addI = 0, addD = 0;
@@ -771,7 +778,7 @@ async function importZip(file) {
     if (replace && data.tipo==='copia' && !data.incompleta) st('meta').put({k:'ultima_copia',v:data.generado||new Date().toISOString()});
     if (data.lineas_originales?.length) st('meta').put({ k: 'lineas_originales', v: data.lineas_originales });
     st('meta').put({ k: 'cambios', v: replace && data.tipo === 'copia' && !data.incompleta ? 0 : (cambiosPrev + addI + addD + addE + (replace ? 1:0)) });
-    await txDone(tx);
+    await txDone(tx); cloudChanged();
     if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
     await load(); $('#toast').classList.add('hidden'); go('inicio');
     toast(replace ? `Restaurado: ${addI} intervenciones · ${addD} documentos` : `Importado: ${addI} intervenciones · ${addD} documentos${saltados ? ` · ${saltados} documento(s) ya existían` : ''}`, 4000);
@@ -781,7 +788,7 @@ async function importZip(file) {
 /* ---------- Arranque y actualizaciones ---------- */
 (async function init() {
   try { db = await openDB(); } catch (e) { $('#view').innerHTML = `<div class="empty">No se puede abrir el almacenamiento: ${esc(e.message)}</div>`; return; }
-  await load(); go('inicio');
+  await load(); await initCloud(); go('inicio');
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').then(reg => {
       const ask = w => toast('Nueva versión disponible', 15000, { label: 'Actualizar', fn: () => w.postMessage('skipWaiting') });
