@@ -29,12 +29,36 @@ async function cloudRequest(url,opts={}){
     return body;
   }finally{clearTimeout(t);}
 }
+function cloudLoginMessage(e){
+  const stage=e.stage||'login', code=String(e.code||''), msg=String(e.message||'');
+  if(e.code==='account')return 'Esta cuenta no está autorizada para consultar el historial de Mi Taller.';
+  if(stage==='storage')return 'La cuenta es correcta, pero este navegador no ha podido guardar la sesión local. Comprueba los permisos de almacenamiento del navegador.';
+  if(!navigator.onLine)return 'El ordenador está sin conexión a Internet.';
+  if(e.name==='AbortError'||e.name==='TypeError'||e instanceof TypeError){
+    const service=stage==='firestore'?'la base de datos de Firebase':'el servicio de acceso de Firebase';
+    return 'No se ha podido contactar con '+service+'. Comprueba la red o si bloquea el acceso a los servicios de Google.';
+  }
+  if(stage==='firestore'){
+    if(code==='invalid')return 'La cuenta es correcta, pero la referencia de la copia en la nube no es válida. No se ha modificado nada.';
+    if(code==='401'||code==='403')return 'La cuenta es correcta, pero Firebase ha denegado el acceso al historial.';
+    return 'La cuenta es correcta, pero no se ha podido consultar el historial'+(/^\d{3}$/.test(code)?' (HTTP '+code+')':'')+'.';
+  }
+  if(/INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD|INVALID_CREDENTIAL|EMAIL_NOT_FOUND|INVALID_EMAIL/.test(msg))return 'Firebase ha rechazado el correo o la contraseña de Mi Taller. Usa la cuenta creada para la app, no la contraseña de Gmail salvo que coincidan.';
+  if(/TOO_MANY_ATTEMPTS_TRY_LATER|TOO_MANY_REQUESTS|QUOTA_EXCEEDED/.test(msg)||code==='429')return 'Firebase ha limitado temporalmente los intentos de acceso. Espera antes de volver a intentarlo.';
+  if(/USER_DISABLED/.test(msg))return 'La cuenta de Mi Taller está deshabilitada en Firebase.';
+  if(/OPERATION_NOT_ALLOWED|PASSWORD_LOGIN_DISABLED/.test(msg))return 'El acceso con correo y contraseña no está habilitado en Firebase.';
+  if(/API_KEY_INVALID|API_KEY_SERVICE_BLOCKED|API_KEY_HTTP_REFERRER_BLOCKED|PERMISSION_DENIED/.test(msg)||code==='403')return 'Firebase ha denegado la solicitud de acceso. Hay que revisar la configuración de la aplicación o las restricciones de la clave web.';
+  return 'Firebase no ha completado el acceso'+(/^\d{3}$/.test(code)?' (HTTP '+code+')':'')+'. No se ha modificado tu historial.';
+}
 async function cloudSignIn(email,password){
-  const r=await cloudRequest('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(CLOUD_KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true})});
-  if(!r.localId||!r.idToken||!r.refreshToken)throw syncFail('No se pudo iniciar sesión.','auth');
+  let r;
+  try{
+    r=await cloudRequest('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(CLOUD_KEY),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true})});
+    if(!r.localId||!r.idToken||!r.refreshToken)throw syncFail('No se pudo iniciar sesión.','auth');
+  }catch(e){e.stage='login';throw e;}
   C.session={uid:r.localId,email:r.email||email,token:r.idToken,refresh:r.refreshToken,expires:Date.now()+Number(r.expiresIn||3600)*1000};
-  try { await cloudHead(); } catch(e) { C.session=null; if(e.code==='403')throw syncFail('Este usuario no está autorizado.','account'); throw e; }
-  await setMeta('cloud_session',C.session);
+  try { await cloudHead(); } catch(e) { C.session=null; if(e.code==='403')throw syncFail('Este usuario no está autorizado.','account'); e.stage='firestore';throw e; }
+  try{await setMeta('cloud_session',C.session);}catch(e){C.session=null;e.stage='storage';throw e;}
 }
 async function cloudToken(){
   if(!C.session||!C.session.uid)throw syncFail('Inicia sesión.','auth');
@@ -239,8 +263,8 @@ async function initCloud(){
 async function openCloud(){
   const body=C.session?
     '<div class="card pad"><b>'+esc(C.session.email||'Usuario autorizado')+'</b><p class="sub" id="cloud-state"></p><p class="sub" id="cloud-last"></p><button class="btn primary mt" id="cloud-sync">Sincronizar ahora</button></div><div class="card pad mt hidden" id="cloud-resolve"><h2>Resolver copia</h2><p class="sub">Las dos versiones podrían contener cambios distintos. Guarda una copia de ambas antes de elegir.</p><button class="btn ghost mt" id="cloud-download">Descargar copia de la nube</button><button class="btn ghost mt" id="cloud-local-backup">Guardar copia de este dispositivo</button><button class="btn ghost mt" id="cloud-use-remote">Usar versión de la nube</button><button class="btn danger mt" id="cloud-use-local">Usar versión de este dispositivo</button></div><button class="btn ghost mt" id="cloud-logout">Desconectar</button><p class="sub">Desconectar no elimina el historial descargado de este dispositivo.</p>':
-    '<div class="card pad"><p>Conecta con tu cuenta de Mi Taller. Tus datos se conservan también sin conexión.</p><form class="form" id="cloud-login" autocomplete="on"><label for="cloud-email">Correo electrónico</label><input id="cloud-email" type="email" name="email" autocomplete="username" required><label for="cloud-pass">Contraseña de Mi Taller</label><input id="cloud-pass" type="password" name="password" autocomplete="current-password" required><button class="btn primary mt" type="submit">Conectar</button><p id="cloud-login-error" class="sub" role="status"></p></form></div>';
-  extraSheet('Sincronización',body+'<p class="sub mt">Firebase Spark · sin facturación. Las copias independientes en iCloud siguen siendo importantes.</p>');
+    '<div class="card pad"><p>Conecta con tu cuenta de Mi Taller. Tus datos se conservan también sin conexión.</p><form class="form" id="cloud-login" autocomplete="on"><label for="cloud-email">Correo electrónico</label><input id="cloud-email" type="email" name="email" autocomplete="username" required><label for="cloud-pass">Contraseña de Mi Taller</label><div class="cloud-password"><input id="cloud-pass" type="password" name="password" autocomplete="current-password" required><button class="cloud-show-pass" id="cloud-show-pass" type="button" aria-pressed="false">Mostrar</button></div><p class="hint">La contraseña es la que creaste para Mi Taller.</p><button class="btn primary mt" type="submit">Conectar</button><p id="cloud-login-error" class="sub" role="status"></p></form></div>';
+  extraSheet('Sincronización',body+'<p class="sub mt">Firebase Spark · sin facturación. Las copias independientes en iCloud siguen siendo importantes.</p><p class="sub">Versión '+APP_VERSION+'</p>');
   if(C.session){
     $('#cloud-sync').onclick=()=>cloudRun(true);
     $('#cloud-logout').onclick=async()=>{if(C.busy)return;C.stopping=true;clearTimeout(C.timer);C.session=null;await setMeta('cloud_session',null);C.stopping=false;cloudSet('disconnected');openCloud();};
@@ -249,11 +273,15 @@ async function openCloud(){
     $('#cloud-use-remote').onclick=()=>resolveCloud('remote');
     $('#cloud-use-local').onclick=()=>resolveCloud('local');
   }else{
+    $('#cloud-show-pass').onclick=()=>{
+      const field=$('#cloud-pass'),button=$('#cloud-show-pass'),show=field.type==='password';
+      field.type=show?'text':'password';button.textContent=show?'Ocultar':'Mostrar';button.setAttribute('aria-pressed',String(show));
+    };
     $('#cloud-login').onsubmit=async e=>{
-      e.preventDefault();const f=e.target,b=f.querySelector('button'),v=new FormData(f);
+      e.preventDefault();const f=e.target,b=f.querySelector('button[type=submit]'),v=new FormData(f);
       b.disabled=true;$('#cloud-login-error').textContent='Conectando…';
       try{await cloudSignIn(String(v.get('email')).trim(),String(v.get('password')));f.reset();closeSheet();cloudSet('idle');await cloudRun(false);}
-      catch(err){f.querySelector('[name=password]').value='';$('#cloud-login-error').textContent=err.code==='account'?err.message:'No se pudo conectar. Comprueba correo, contraseña y conexión.';b.disabled=false;}
+      catch(err){const field=f.querySelector('[name=password]');field.type='password';const toggle=$('#cloud-show-pass');if(toggle){toggle.textContent='Mostrar';toggle.setAttribute('aria-pressed','false');}const status=$('#cloud-login-error');if(status)status.textContent=cloudLoginMessage(err);b.disabled=false;}
     };
   }
   renderCloudStatus();
