@@ -1,7 +1,8 @@
 /* Mi Taller V1.0 — PWA personal de mantenimiento de vehículos.
    Datos solo en este dispositivo (IndexedDB). Sin servidores, sin cuentas. */
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
+const APP_LABEL = 'V1.0 R1 — Integridad documental';
 const SCHEMA = 1;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
 
@@ -127,7 +128,7 @@ async function vInicio() {
     return;
   }
   const k = kpis(), bs = await backupStatus();
-  const foto = S.vehiculo?.foto_blob ? objURL(S.vehiculo.foto_blob) : null;
+  const fb = vehFoto(S.vehiculo); const foto = fb ? objURL(fb) : null;
   const ult = S.items.slice(0, 4);
   v.innerHTML = `
     <div class="brand"><div class="logo">Mi <i>Taller</i></div></div>
@@ -144,7 +145,8 @@ async function vInicio() {
     </div>
     <h2>Últimas intervenciones</h2>
     <div class="card"><ul class="list">${ult.map(rowHTML).join('') || '<li class="empty">Sin intervenciones</li>'}</ul></div>
-    <button class="btn primary mt" id="b-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir mantenimiento</button>`;
+    <button class="btn primary mt" id="b-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir mantenimiento</button>
+    <p class="sub version" style="text-align:center;margin-top:18px;font-size:12px">Mi Taller ${APP_LABEL} · ${APP_VERSION}</p>`;
   bindRows(v);
   $('#b-add').onclick = () => go('anadir');
   if ($('#b-copia')) $('#b-copia').onclick = () => doBackup();
@@ -185,6 +187,68 @@ function vHistorial() {
   draw();
 }
 
+/* ---------- Documentos: acceso unificado (Blob V1.0 / ArrayBuffer R1) ----------
+   V1.0 guardaba el contenido como Blob (campos blob / mini_blob / foto_blob).
+   Desde R1 se guarda como ArrayBuffer (data / mini_data / foto_data) con su mime.
+   Ambos formatos conviven: nunca se convierten ni se reescriben automáticamente. */
+const mimeOf = d => d.mime || (d.tipo === 'pdf' ? 'application/pdf' : 'image/jpeg');
+const formatoDoc = d => d.data ? 'ArrayBuffer (R1)' : (d.blob ? 'Blob (V1.0)' : 'sin contenido');
+function docBlob(d) {
+  if (d.data instanceof ArrayBuffer) return new Blob([d.data], { type: mimeOf(d) });
+  if (d.blob instanceof Blob) return d.blob;
+  return null;
+}
+function docMini(d) {
+  if (d.mini_data instanceof ArrayBuffer) return new Blob([d.mini_data], { type: 'image/jpeg' });
+  if (d.mini_blob instanceof Blob) return d.mini_blob;
+  return null;
+}
+function vehFoto(v) {
+  if (!v) return null;
+  if (v.foto_data instanceof ArrayBuffer) return new Blob([v.foto_data], { type: 'image/jpeg' });
+  if (v.foto_blob instanceof Blob) return v.foto_blob;
+  return null;
+}
+/* Lee el contenido completo. Lanza un error con .tipo = 'inaccesible' si no se puede leer. */
+async function readDocBytes(d) {
+  if (d.data instanceof ArrayBuffer) return d.data;
+  if (d.blob instanceof Blob) {
+    try { return await d.blob.arrayBuffer(); }
+    catch (e) { const err = new Error('El contenido no se puede leer (' + (e.name || 'error') + ')'); err.tipo = 'inaccesible'; throw err; }
+  }
+  const err = new Error('El registro no tiene contenido'); err.tipo = 'inaccesible'; throw err;
+}
+async function readMiniBytes(d) {
+  if (d.mini_data instanceof ArrayBuffer) return d.mini_data;
+  if (d.mini_blob instanceof Blob) return await d.mini_blob.arrayBuffer();
+  return null;
+}
+const isPDFBytes = u8 => u8.length > 8 && u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46;
+const isJPEGBytes = u8 => u8.length > 3 && u8[0] === 0xFF && u8[1] === 0xD8;
+const isPNGBytes = u8 => u8.length > 8 && u8[0] === 0x89 && u8[1] === 0x50;
+function pdfHasEOF(u8) { const tail = new TextDecoder('latin1').decode(u8.subarray(Math.max(0, u8.length - 2048))); return tail.includes('%%EOF'); }
+
+/* ---------- PDF.js (incluido en la app, sin dependencias externas) ---------- */
+let _pdfjs = null;
+async function pdfLib() {
+  if (!_pdfjs) { _pdfjs = await import('./pdfjs/pdf.min.mjs'); _pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs/pdf.worker.min.mjs', location.href).href; }
+  return _pdfjs;
+}
+async function openPDF(bytes) {
+  const lib = await pdfLib();
+  return lib.getDocument({ data: new Uint8Array(bytes.slice(0)), cMapUrl: new URL('pdfjs/cmaps/', location.href).href, cMapPacked: true,
+    standardFontDataUrl: new URL('pdfjs/standard_fonts/', location.href).href, isEvalSupported: false, useSystemFonts: false }).promise;
+}
+async function pdfThumb(bytes, max = 360) {
+  const pdf = await openPDF(bytes); try {
+    const page = await pdf.getPage(1); const vp0 = page.getViewport({ scale: 1 }); const k = max / Math.max(vp0.width, vp0.height);
+    const vp = page.getViewport({ scale: k }); const c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: g, viewport: vp }).promise;
+    return await new Promise(r => c.toBlob(r, 'image/jpeg', 0.75));
+  } finally { pdf.destroy(); }
+}
+
 /* ---------- Detalle ---------- */
 async function openDetail(id) {
   const x = await get('intervenciones', id); if (!x) return;
@@ -193,13 +257,14 @@ async function openDetail(id) {
   const hist = [];
   if (x.importe_numbers != null) hist.push(`Importe registrado en Numbers: <b>${eur(x.importe_numbers)}</b> · importe de la factura: <b>${eur(x.importe_factura)}</b>`);
   if (x.origen_numbers) hist.push(`Origen: ${esc(x.origen_numbers)} (hoja Numbers archivada)`);
+  const thumb = (d, i) => { const m = docMini(d); return `<button class="th" data-i="${i}">${m ? `<img src="${objURL(m)}" alt="">` : `<span class="pdfph" data-pdf="${i}">${d.tipo === 'pdf' ? 'PDF' : 'Doc'}</span>`}<span class="pg">${i + 1}</span></button>`; };
   sh.innerHTML = `<div class="bar"><button id="d-back">‹ Atrás</button><span class="ttl">Intervención</span><button id="d-edit">Editar</button></div>
     <div class="sub mt">${fdate(x.fecha)}</div>
     <div class="amount-big num">${eur(x.importe)}</div>
     <div style="font-size:19px;font-weight:600;margin:6px 0 16px">${esc(x.descripcion || '(sin descripción)')}</div>
     <div class="card pad"><dl class="kv"><dt>Kilometraje</dt><dd class="num">${kmf(x.km)}</dd><dt>Taller</dt><dd>${esc(x.taller || '—')}</dd><dt>Categoría</dt><dd>${esc(x.categoria || '—')}</dd></dl></div>
     <h2>Facturas ${docs.length ? `<span class="sub">(${docs.length})</span>` : ''}</h2>
-    <div class="thumbs">${docs.map((d, i) => `<button class="th" data-i="${i}">${d.mini_blob ? `<img src="${objURL(d.mini_blob)}" alt="">` : '<span>PDF</span>'}<span class="pg">${i + 1}</span></button>`).join('') || '<div class="sub">Sin documentos</div>'}</div>
+    <div class="thumbs">${docs.map(thumb).join('') || '<div class="sub">Sin documentos</div>'}</div>
     ${x.observaciones ? `<h2>Observaciones</h2><div class="card pad" style="white-space:pre-wrap">${esc(x.observaciones).replace(/ \| /g, '\n')}</div>` : ''}
     ${hist.length ? `<div class="hist">${hist.join('<br>')}</div>` : ''}
     <button class="btn danger" style="margin-top:28px" id="d-del">Eliminar intervención</button>`;
@@ -207,6 +272,11 @@ async function openDetail(id) {
   $('#d-back').onclick = closeSheet;
   $('#d-edit').onclick = () => openForm(x, docs);
   sh.querySelectorAll('.th[data-i]').forEach(b => b.onclick = () => openViewer(docs, +b.dataset.i));
+  // Miniatura de PDF generada al vuelo (solo visualización; no se guarda nada).
+  sh.querySelectorAll('[data-pdf]').forEach(async ph => {
+    const d = docs[+ph.dataset.pdf]; if (d.tipo !== 'pdf') return;
+    try { const b = await pdfThumb(await readDocBytes(d)); ph.outerHTML = `<img src="${objURL(b)}" alt="">`; } catch { ph.textContent = 'PDF'; }
+  });
   $('#d-del').onclick = async () => {
     if (!await confirmBox('¿Eliminar esta intervención?', `${esc(fdate(x.fecha))} · ${esc(x.descripcion || '')} · ${eur(x.importe)}<br>También se eliminarán ${docs.length} documento(s). Esta acción no se puede deshacer.`, 'Eliminar', true)) return;
     const tx = db.transaction(['intervenciones', 'documentos'], 'readwrite');
@@ -216,20 +286,66 @@ async function openDetail(id) {
 }
 function closeSheet() { const sh = $('#sheet'); sh.classList.add('hidden'); sh.innerHTML = ''; }
 
-/* ---------- Visor con zoom ---------- */
+/* ---------- Visor (imágenes con zoom · PDF con todas sus páginas) ---------- */
 function openViewer(docs, idx) {
-  const vw = $('#viewer'); let i = idx, u = [];
-  const show = () => {
-    u.forEach(URL.revokeObjectURL); u = [];
-    const d = docs[i]; const url = URL.createObjectURL(d.blob); u.push(url);
-    vw.innerHTML = `<div class="vbar"><button id="v-x">Cerrar</button><span>${i + 1} / ${docs.length}</span>${d.tipo === 'pdf' ? `<a href="${url}" target="_blank" style="color:#fff">Abrir</a>` : '<span style="width:60px"></span>'}</div>
-      ${d.tipo === 'pdf' ? `<iframe src="${url}"></iframe>` : `<img id="v-img" src="${url}" alt="">`}
+  const vw = $('#viewer'); let i = idx, u = [], pdfDoc = null;
+  const cleanup = () => { u.forEach(URL.revokeObjectURL); u = []; if (pdfDoc) { pdfDoc.destroy(); pdfDoc = null; } vw.onpointerdown = vw.onpointermove = vw.onpointerup = vw.onpointercancel = vw.onwheel = null; };
+  const close = () => { cleanup(); vw.classList.add('hidden'); vw.innerHTML = ''; vw.classList.remove('pdfmode'); };
+  const show = async () => {
+    cleanup(); const d = docs[i]; const blob = docBlob(d); const isPdf = d.tipo === 'pdf';
+    const url = blob ? URL.createObjectURL(blob) : null; if (url) u.push(url);
+    vw.classList.toggle('pdfmode', isPdf);
+    vw.innerHTML = `<div class="vbar"><button id="v-x">Cerrar</button><span id="v-t">${i + 1} / ${docs.length}</span>
+        ${isPdf && blob ? `<span><button id="v-sh">Compartir</button></span>` : '<span style="width:60px"></span>'}</div>
+      ${!blob ? `<div class="vmsg">No se puede mostrar este documento: el registro no tiene contenido.</div>` :
+        isPdf ? `<div class="pdfwrap" id="v-pdf"><div class="vmsg">Abriendo PDF…</div></div>
+                 <div class="zoombar"><button id="z-m" aria-label="Reducir">−</button><span id="z-v">100 %</span><button id="z-p" aria-label="Ampliar">+</button></div>`
+              : `<img id="v-img" src="${url}" alt="">`}
       ${docs.length > 1 ? `<div class="nav"><button id="v-p">‹</button><button id="v-n">›</button></div>` : ''}`;
-    $('#v-x').onclick = () => { vw.classList.add('hidden'); vw.innerHTML = ''; u.forEach(URL.revokeObjectURL); };
+    $('#v-x').onclick = close;
     if ($('#v-p')) { $('#v-p').onclick = () => { i = (i - 1 + docs.length) % docs.length; show(); }; $('#v-n').onclick = () => { i = (i + 1) % docs.length; show(); }; }
-    if (d.tipo !== 'pdf') zoomable($('#v-img'), vw);
+    if (!blob) return;
+    if (!isPdf) {
+      const img = $('#v-img');
+      img.onerror = () => { img.replaceWith(Object.assign(document.createElement('div'), { className: 'vmsg', textContent: 'No se puede mostrar esta imagen. Usa «Comprobar documentos» en la pestaña Copia.' })); };
+      zoomable(img, vw); return;
+    }
+    $('#v-sh').onclick = () => shareOriginal(d, blob, url);
+    try { pdfDoc = await openPDF(await readDocBytes(d)); }
+    catch (e) { $('#v-pdf').innerHTML = `<div class="vmsg">No se puede abrir este PDF (${esc(e.message)}). Prueba «Compartir» para abrir el original en otra app.</div>`; return; }
+    renderPDF(pdfDoc, $('#v-pdf'));
   };
   vw.classList.remove('hidden'); show();
+}
+async function shareOriginal(d, blob, url) {
+  const file = new File([blob], d.nombre_original && /\.pdf$/i.test(d.nombre_original) ? d.nombre_original : 'documento.pdf', { type: 'application/pdf' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+  window.open(url, '_blank');
+}
+async function renderPDF(pdf, wrap) {
+  const n = pdf.numPages; $('#v-t').textContent = `PDF · ${n} página${n > 1 ? 's' : ''}`;
+  let zoom = 1; const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  wrap.innerHTML = Array.from({ length: n }, (_, k) => `<div class="pg-box" data-p="${k + 1}"><canvas></canvas><span class="pg-n">${k + 1} / ${n}</span></div>`).join('');
+  const boxes = [...wrap.querySelectorAll('.pg-box')]; const rendered = new Map();
+  const first = await pdf.getPage(1); const vp1 = first.getViewport({ scale: 1 });
+  const baseW = () => wrap.clientWidth - 16;
+  const size = () => boxes.forEach(b => { const w = baseW() * zoom; b.style.width = w + 'px'; b.style.height = (w * vp1.height / vp1.width) + 'px'; });
+  const draw = async b => {
+    const p = +b.dataset.p, key = p + '@' + zoom; if (rendered.get(p) === key) return; rendered.set(p, key);
+    const page = await pdf.getPage(p); const v0 = page.getViewport({ scale: 1 });
+    let scale = (baseW() * zoom / v0.width) * dpr; const maxPx = 16e6; if (v0.width * v0.height * scale * scale > maxPx) scale = Math.sqrt(maxPx / (v0.width * v0.height));
+    const vp = page.getViewport({ scale }); const c = b.querySelector('canvas');
+    c.width = Math.floor(vp.width); c.height = Math.floor(vp.height); c.style.width = '100%'; c.style.height = (baseW() * zoom * v0.height / v0.width) + 'px';
+    b.style.height = c.style.height;
+    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise.catch(() => {});
+    b.dataset.ok = '1';
+  };
+  const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) draw(e.target); }), { root: wrap, rootMargin: '600px 0px' });
+  size(); boxes.forEach(b => io.observe(b));
+  const setZoom = z => { zoom = Math.max(1, Math.min(4, z)); $('#z-v').textContent = Math.round(zoom * 100) + ' %'; size(); boxes.forEach(b => { const r = b.getBoundingClientRect(); if (r.bottom > -600 && r.top < innerHeight + 600) draw(b); }); };
+  $('#z-p').onclick = () => setZoom(zoom + 0.5); $('#z-m').onclick = () => setZoom(zoom - 0.5);
+  let lastTap = 0; wrap.addEventListener('click', () => { const t = Date.now(); if (t - lastTap < 300) setZoom(zoom > 1 ? 1 : 2); lastTap = t; });
+  wrap.__pdfTest = { pages: n, rendered: () => boxes.filter(b => b.dataset.ok).length };
 }
 function zoomable(img, box) {
   let s = 1, x = 0, y = 0, base = 1; const pts = new Map(); let start = null, lastTap = 0;
@@ -248,7 +364,7 @@ function zoomable(img, box) {
   box.onwheel = e => { e.preventDefault(); zoomAt(s * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX, e.clientY); };
 }
 
-/* ---------- Procesado de documentos ---------- */
+/* ---------- Procesado de documentos nuevos (se guardan como ArrayBuffer) ---------- */
 async function decodeImage(file) {
   try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); }
   catch { return await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('Formato de imagen no compatible')); im.src = URL.createObjectURL(file); }); }
@@ -261,12 +377,14 @@ function canvasJPEG(src, max, q) {
 }
 async function processFile(file) {
   if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-    const blob = new Blob([await file.arrayBuffer()], { type: 'application/pdf' });
-    return { tipo: 'pdf', blob, mini_blob: null, huella: await sha256(blob), nombre_original: file.name };
+    const data = await file.arrayBuffer(); // PDF original completo, byte a byte
+    if (!isPDFBytes(new Uint8Array(data))) throw new Error('el archivo no es un PDF válido');
+    let mini = null; try { const t = await pdfThumb(data); mini = t ? await t.arrayBuffer() : null; } catch {}
+    return { tipo: 'pdf', mime: 'application/pdf', data, mini_data: mini, huella: await sha256(data), bytes: data.byteLength, nombre_original: file.name || 'documento.pdf' };
   }
   const img = await decodeImage(file);
-  const blob = await canvasJPEG(img, 2000, 0.82), mini = await canvasJPEG(img, 360, 0.75);
-  return { tipo: 'imagen', blob, mini_blob: mini, huella: await sha256(blob), nombre_original: file.name || 'foto.jpg' };
+  const data = await (await canvasJPEG(img, 2000, 0.82)).arrayBuffer(), mini = await (await canvasJPEG(img, 360, 0.75)).arrayBuffer();
+  return { tipo: 'imagen', mime: 'image/jpeg', data, mini_data: mini, huella: await sha256(data), bytes: data.byteLength, nombre_original: file.name || 'foto.jpg' };
 }
 
 /* ---------- Añadir ---------- */
@@ -309,7 +427,7 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
   sh.classList.remove('hidden'); sh.scrollTop = 0;
   const drawDocs = () => {
     const box = $('#f-docs'); const list = [...keep.map(d => ({ d, src: 'k' })), ...pending.map(d => ({ d, src: 'p' }))];
-    box.innerHTML = list.map((o, i) => `<div class="th">${o.d.mini_blob ? `<img src="${objURL(o.d.mini_blob)}" alt="">` : '<span>PDF</span>'}<span class="pg">${i + 1}</span><button type="button" class="x" data-i="${i}">×</button></div>`).join('') +
+    box.innerHTML = list.map((o, i) => { const m = docMini(o.d); return `<div class="th">${m ? `<img src="${objURL(m)}" alt="">` : '<span>PDF</span>'}<span class="pg">${i + 1}</span><button type="button" class="x" data-i="${i}">×</button></div>`; }).join('') +
       (list.length ? '' : '<div class="sub">Sin documentos</div>');
     box.querySelectorAll('.x').forEach(b => b.onclick = () => { const o = list[+b.dataset.i]; if (o.src === 'k') { keep = keep.filter(d => d !== o.d); removed.push(o.d); } else pending.splice(pending.indexOf(o.d), 1); drawDocs(); });
   };
@@ -345,9 +463,11 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
       categoria: fd.get('categoria') || null, observaciones: (fd.get('observaciones') || '').trim() || null, creado: x.creado || now, modificado: now });
     const tx = db.transaction(['intervenciones', 'documentos'], 'readwrite');
     tx.objectStore('intervenciones').put(rec);
+    // R1 (incidencia 001): los documentos existentes NO se vuelven a escribir nunca al editar.
+    // Reescribir un Blob leído de IndexedDB puede invalidar su contenido en Safari/iOS.
     removed.forEach(d => tx.objectStore('documentos').delete(d.id));
-    keep.forEach((d, i) => { d.pagina = i + 1; tx.objectStore('documentos').put(d); });
-    pending.forEach((d, i) => tx.objectStore('documentos').put(Object.assign(d, { id: uuid(), intervencion_id: rec.id, pagina: keep.length + i + 1, creado: now })));
+    const maxPag = keep.reduce((m, d) => Math.max(m, d.pagina || 0), 0);
+    pending.forEach((d, i) => tx.objectStore('documentos').add(Object.assign(d, { id: uuid(), intervencion_id: rec.id, pagina: maxPag + i + 1, creado: now })));
     try { await txDone(tx); } catch (err) { $('#f-save').disabled = false; return toast('Error al guardar: ' + err.message, 4000); }
     await markChanged(); await load(); closeSheet();
     if (edit) { go(S.tab); openDetail(rec.id); } else go(S.tab === 'anadir' ? 'inicio' : S.tab);
@@ -396,7 +516,7 @@ function kmChart(pts) {
     <text x="${pl}" y="${H - 6}" font-size="9" fill="var(--sub)">${yrs[0]}</text><text x="${W - pr}" y="${H - 6}" font-size="9" text-anchor="end" fill="var(--sub)">${yrs[yrs.length - 1]}</text></svg>`;
 }
 
-/* ---------- Copia de seguridad / restauración ---------- */
+/* ---------- Copia de seguridad / restauración / diagnóstico ---------- */
 async function vCopia() {
   const bs = await backupStatus(); const est = navigator.storage?.estimate ? await navigator.storage.estimate() : null;
   const persist = navigator.storage?.persisted ? await navigator.storage.persisted() : null;
@@ -408,47 +528,154 @@ async function vCopia() {
       <dt>Almacenamiento persistente</dt><dd>${persist == null ? '—' : persist ? 'Sí' : 'No concedido'}</dd></dl></div>
     <button class="btn primary mt" id="c-bk"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>Hacer copia completa</button>
     <p class="sub" style="margin:8px 4px">Se genera un ZIP verificado con todos los datos y facturas. En el menú Compartir elige <b>Guardar en Archivos → iCloud Drive</b>.</p>
+    <h2>Integridad</h2>
+    <button class="btn ghost" id="c-dg">Comprobar documentos</button>
+    <p class="sub" style="margin:8px 4px">Revisa cada documento guardado sin modificar nada.</p>
     <h2>Restaurar o importar</h2>
     <button class="btn ghost" id="c-rs">Elegir archivo ZIP…</button>
     <p class="sub" style="margin:8px 4px">Sirve para una copia de Mi Taller o para el historial migrado. Se verifica antes de tocar nada y no crea duplicados.</p>
-    <p class="sub" style="margin:28px 4px 0;text-align:center">Mi Taller ${APP_VERSION} · Datos guardados solo en este dispositivo</p>`;
+    <p class="sub version" id="ver" style="margin:28px 4px 0;text-align:center">Mi Taller ${APP_LABEL}<br>versión ${APP_VERSION} · Datos guardados solo en este dispositivo</p>`;
   $('#c-bk').onclick = () => doBackup();
   $('#c-rs').onclick = () => pickZip();
+  $('#c-dg').onclick = () => openDiagnostico();
 }
-async function buildBackup() {
-  const zip = new JSZip(); const hashes = {};
-  const add = async (path, blob) => { zip.file(path, blob, { binary: true }); hashes[path] = await sha256(blob); };
+
+/* --- Diagnóstico de documentos: ESTRICTAMENTE DE SOLO LECTURA (no escribe en IndexedDB) --- */
+async function checkDoc(d) {
+  const r = { id: d.id, estado: 'correcto', detalle: '', paginas: null, formato: formatoDoc(d), bytes: null, mini: 'sin miniatura' };
+  let bytes;
+  try { bytes = await readDocBytes(d); }
+  catch (e) { r.estado = 'inaccesible'; r.detalle = e.message; return r; }
+  const u8 = new Uint8Array(bytes); r.bytes = u8.length;
+  if (!u8.length) { r.estado = 'danado'; r.detalle = 'Contenido vacío (0 bytes)'; return r; }
+  if (d.huella) { const h = await sha256(bytes); if (h !== d.huella) { r.estado = 'danado'; r.detalle = 'El contenido no coincide con su huella original'; return r; } }
+  if (d.tipo === 'pdf') {
+    if (!isPDFBytes(u8)) { r.estado = 'danado'; r.detalle = 'No tiene cabecera PDF'; return r; }
+    if (!pdfHasEOF(u8)) { r.estado = 'danado'; r.detalle = 'PDF incompleto (falta el final del archivo)'; return r; }
+    try { const pdf = await openPDF(bytes); r.paginas = pdf.numPages; await pdf.getPage(1); pdf.destroy(); }
+    catch (e) { r.estado = 'visualizacion'; r.detalle = 'Contenido íntegro, pero no se puede interpretar el PDF: ' + e.message; return r; }
+    if (r.paginas > 1) r.detalle = `PDF completo de ${r.paginas} páginas (la V1.0 solo mostraba la primera; R1 muestra todas)`;
+  } else {
+    if (!isJPEGBytes(u8) && !isPNGBytes(u8)) { r.estado = 'danado'; r.detalle = 'Formato de imagen no reconocido'; return r; }
+    try { const bmp = await createImageBitmap(new Blob([bytes], { type: mimeOf(d) })); bmp.close && bmp.close(); }
+    catch (e) { r.estado = 'visualizacion'; r.detalle = 'Contenido íntegro, pero la imagen no se puede decodificar'; return r; }
+  }
+  try { const m = await readMiniBytes(d); r.mini = m ? (m.byteLength ? 'correcta' : 'vacía') : 'sin miniatura'; } catch { r.mini = 'inaccesible'; }
+  return r;
+}
+const ESTADOS = { correcto: ['Correcto', '#30A46C'], visualizacion: ['Problema de visualización', '#F5A524'], danado: ['Dañado', 'var(--accent)'], inaccesible: ['Inaccesible', 'var(--accent)'] };
+async function openDiagnostico() {
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="bar"><button id="g-x">‹ Atrás</button><span class="ttl">Comprobar documentos</span><span style="width:60px"></span></div>
+    <p class="sub">Solo lectura: no se modifica ningún dato. ${APP_LABEL} · ${APP_VERSION}</p><div id="g-out" class="card pad">Comprobando…</div><div id="g-zip"></div>`;
+  sh.classList.remove('hidden'); $('#g-x').onclick = closeSheet;
+  const docs = await all('documentos'); const its = Object.fromEntries((await all('intervenciones')).map(i => [i.id, i]));
+  const res = []; let k = 0;
+  for (const d of docs) { res.push(Object.assign(await checkDoc(d), { doc: d, it: its[d.intervencion_id] })); $('#g-out').textContent = `Comprobando ${++k} de ${docs.length}…`; }
+  let foto = 'sin foto'; const v = S.vehiculo;
+  if (v) { const fb = vehFoto(v); if (fb) { try { const b = await fb.arrayBuffer(); foto = b.byteLength ? 'correcta' : 'vacía'; } catch { foto = 'inaccesible'; } } }
+  const cnt = st => res.filter(r => r.estado === st).length;
+  const problemas = res.filter(r => r.estado !== 'correcto');
+  const multi = res.filter(r => r.paginas > 1);
+  const linea = r => `<li class="row" style="align-items:flex-start"><div class="main"><div class="t1" style="white-space:normal">${r.it ? fdate(r.it.fecha) + ' · ' + esc(r.it.descripcion || '') : 'Intervención desconocida'}</div>
+      <div class="t2" style="white-space:normal">Pág. ${r.doc.pagina || '?'} · ${r.doc.tipo === 'pdf' ? 'PDF' : 'Imagen'} · ${esc(r.formato)}${r.bytes != null ? ' · ' + Math.round(r.bytes / 1024) + ' KB' : ''}<br>${esc(r.detalle)}</div></div>
+      <div style="color:${ESTADOS[r.estado][1]};font-weight:600;font-size:13px;text-align:right">${ESTADOS[r.estado][0]}</div></li>`;
+  $('#g-out').outerHTML = `<div class="card pad"><dl class="kv">
+      <dt>Documentos revisados</dt><dd class="num">${res.length}</dd>
+      <dt style="color:#30A46C">Correctos</dt><dd class="num">${cnt('correcto')}</dd>
+      <dt>Problema de visualización</dt><dd class="num">${cnt('visualizacion')}</dd>
+      <dt>Dañados</dt><dd class="num">${cnt('danado')}</dd>
+      <dt>Inaccesibles</dt><dd class="num">${cnt('inaccesible')}</dd>
+      <dt>PDF multipágina</dt><dd class="num">${multi.length}</dd>
+      <dt>Formato V1.0 / R1</dt><dd class="num">${res.filter(r => r.formato.startsWith('Blob')).length} / ${res.filter(r => r.formato.startsWith('Array')).length}</dd>
+      <dt>Foto del vehículo</dt><dd>${foto}</dd></dl>
+      <div class="legend" style="margin-top:10px"><b>Dañado</b>: se lee, pero el contenido no es el original. <b>Inaccesible</b>: el registro existe pero su contenido no se puede leer. <b>Visualización</b>: contenido íntegro que no se puede mostrar.</div></div>
+    ${problemas.length ? `<h2>Documentos con incidencias (${problemas.length})</h2><div class="card"><ul class="list">${problemas.map(linea).join('')}</ul></div>` : '<p class="sub mt" style="text-align:center">✔ Ningún documento con incidencias.</p>'}
+    ${multi.length ? `<h2>PDF multipágina</h2><div class="card"><ul class="list">${multi.map(linea).join('')}</ul></div>` : ''}
+    ${problemas.length ? `<h2>¿Se pueden recuperar?</h2><p class="sub">Compara, sin modificar nada, los documentos afectados con un ZIP (historial migrado o copia anterior).</p><button class="btn ghost" id="g-cmp">Comparar con un ZIP…</button>` : ''}`;
+  window.__diag = res.map(r => ({ id: r.id, estado: r.estado, paginas: r.paginas, formato: r.formato, detalle: r.detalle }));
+  if ($('#g-cmp')) $('#g-cmp').onclick = () => { const inp = $('#in-zip'); inp.value = ''; inp.onchange = () => inp.files[0] && compararZip(inp.files[0], problemas); inp.click(); };
+}
+async function compararZip(file, problemas) {
+  const box = $('#g-zip'); box.innerHTML = '<p class="sub mt">Verificando ZIP…</p>';
+  const r = await readZip(file);
+  if (!r.data) { box.innerHTML = `<p class="sub mt">ZIP no válido: ${esc(r.errores[0])}</p>`; return; }
+  const porId = Object.fromEntries((r.data.documentos || []).map(d => [d.id, d]));
+  const filas = [];
+  for (const p of problemas) {
+    const z = porId[p.id]; let estado;
+    if (!z) estado = 'No está en este ZIP';
+    else if (p.doc.huella && z.huella && z.huella !== p.doc.huella) estado = 'Mismo identificador, huella distinta: no recuperable desde este ZIP';
+    else { const f = r.zip.file(z.archivo); if (!f) estado = 'Falta el archivo en el ZIP';
+      else { const h = await sha256(await f.async('arraybuffer')); estado = h === (p.doc.huella || z.huella) ? '✔ Recuperable: identificador, huella y contenido verificados' : 'El archivo del ZIP no coincide con la huella: no recuperable'; } }
+    filas.push({ p, estado });
+  }
+  const ok = filas.filter(f => f.estado.startsWith('✔')).length;
+  box.innerHTML = `<h2>Resultado de la comparación</h2><div class="card"><ul class="list">${filas.map(f => `<li class="row"><div class="main"><div class="t1" style="white-space:normal">${f.p.it ? fdate(f.p.it.fecha) + ' · pág. ' + (f.p.doc.pagina || '?') : f.p.id}</div><div class="t2" style="white-space:normal">${esc(f.estado)}</div></div></li>`).join('')}</ul></div>
+    <p class="sub mt">${ok} de ${filas.length} documentos recuperables desde este ZIP${r.errores.length ? ' · Aviso: el ZIP tiene incidencias (' + esc(r.errores[0]) + ')' : ''}. No se ha modificado nada. La reparación requiere autorización (paso A3).</p>`;
+  window.__cmp = filas.map(f => ({ id: f.p.id, estado: f.estado }));
+}
+
+/* --- Copia: nunca se genera una copia incompleta de forma silenciosa --- */
+async function buildBackup(permitirIncompleta = false) {
+  const zip = new JSZip(); const hashes = {}; const fallos = [];
+  const add = async (path, bytes) => { zip.file(path, bytes, { binary: true }); hashes[path] = await sha256(bytes); };
   const vehiculos = await all('vehiculos'), its = await all('intervenciones'), docs = await all('documentos');
+  const itsById = Object.fromEntries(its.map(i => [i.id, i]));
   const vOut = [];
-  for (const v of vehiculos) { const o = { ...v }; delete o.foto_blob; if (v.foto_blob) { o.foto = `vehiculo/${v.id}.jpg`; await add(o.foto, v.foto_blob); } vOut.push(o); }
+  for (const v of vehiculos) { const o = { ...v }; delete o.foto_blob; delete o.foto_data; const fb = vehFoto(v);
+    if (fb) { try { const b = await fb.arrayBuffer(); if (!b.byteLength) throw new Error('vacía'); o.foto = `vehiculo/${v.id}.jpg`; await add(o.foto, b); }
+      catch (e) { fallos.push({ id: v.id, que: 'Foto del vehículo', motivo: 'inaccesible' }); } }
+    vOut.push(o); }
   const dOut = [];
-  for (const d of docs) { const o = { ...d }; delete o.blob; delete o.mini_blob; const ext = d.tipo === 'pdf' ? 'pdf' : 'jpg';
-    o.archivo = `documentos/${d.id}.${ext}`; await add(o.archivo, d.blob);
-    if (d.mini_blob) { o.miniatura = `documentos/${d.id}_mini.jpg`; await add(o.miniatura, d.mini_blob); } else o.miniatura = null; dOut.push(o); }
+  for (const d of docs) {
+    let bytes;
+    try { bytes = await readDocBytes(d); if (!bytes.byteLength) throw Object.assign(new Error('vacío'), { tipo: 'danado' });
+      if (d.huella && await sha256(bytes) !== d.huella) throw Object.assign(new Error('no coincide con su huella'), { tipo: 'danado' }); }
+    catch (e) { const it = itsById[d.intervencion_id]; fallos.push({ id: d.id, que: (it ? fdate(it.fecha) + ' · ' + (it.descripcion || '') : 'Documento') + ' (pág. ' + (d.pagina || '?') + ')', motivo: e.tipo === 'danado' ? 'dañado' : 'inaccesible', intervencion_id: d.intervencion_id }); continue; }
+    const o = { ...d }; delete o.blob; delete o.mini_blob; delete o.data; delete o.mini_data;
+    o.archivo = `documentos/${d.id}.${d.tipo === 'pdf' ? 'pdf' : 'jpg'}`; await add(o.archivo, bytes);
+    let mini = null; try { mini = await readMiniBytes(d); } catch {}
+    if (mini && mini.byteLength) { o.miniatura = `documentos/${d.id}_mini.jpg`; await add(o.miniatura, mini); } else o.miniatura = null;
+    dOut.push(o);
+  }
+  if (fallos.length && !permitirIncompleta) { const e = new Error('Copia incompleta'); e.fallos = fallos; throw e; }
   const data = { app: 'Mi Taller', tipo: 'copia', schema_version: SCHEMA, app_version: APP_VERSION, generado: new Date().toISOString(),
+    incompleta: fallos.length > 0, documentos_omitidos: fallos,
     vehiculos: vOut, intervenciones: its, documentos: dOut, lineas_originales: await getMeta('lineas_originales', []) };
-  const dataBlob = new Blob([JSON.stringify(data)], { type: 'application/json' }); await add('data.json', dataBlob);
-  const manifest = { app: 'Mi Taller', schema_version: SCHEMA, recuentos: { intervenciones: its.length, documentos: dOut.length },
-    total: round2(its.reduce((s, x) => s + (x.importe || 0), 0)), archivos: hashes };
+  await add('data.json', new TextEncoder().encode(JSON.stringify(data)).buffer);
+  const manifest = { app: 'Mi Taller', schema_version: SCHEMA, app_version: APP_VERSION, incompleta: fallos.length > 0, documentos_omitidos: fallos.length,
+    recuentos: { intervenciones: its.length, documentos: dOut.length }, total: round2(its.reduce((s, x) => s + (x.importe || 0), 0)), archivos: hashes };
   zip.file('manifest.json', JSON.stringify(manifest, null, 1));
-  return { blob: await zip.generateAsync({ type: 'blob', compression: 'STORE' }), manifest };
+  return { blob: await zip.generateAsync({ type: 'blob', compression: 'STORE' }), manifest, fallos };
 }
 async function doBackup() {
   toast('Preparando copia…', 60000);
+  let res;
+  try { res = await buildBackup(false); }
+  catch (e) {
+    $('#toast').classList.add('hidden');
+    if (!e.fallos) { toast('No se pudo hacer la copia: ' + e.message, 5000); return; }
+    const lista = e.fallos.slice(0, 6).map(f => `• ${esc(f.que)}: <b>${f.motivo}</b>`).join('<br>') + (e.fallos.length > 6 ? `<br>… y ${e.fallos.length - 6} más` : '');
+    const ok = await confirmBox('La copia no puede ser completa', `${e.fallos.length} documento(s) no se pueden leer correctamente:<br>${lista}<br><br>Puedes cancelar (recomendado) y revisar con «Comprobar documentos», o generar una copia marcada como <b>INCOMPLETA</b> que no incluye esos documentos.`, 'Cancelar', false, `Generar copia INCOMPLETA (sin ${e.fallos.length})`);
+    if (ok !== 'extra') { toast('No se ha generado ninguna copia'); return; }
+    toast('Preparando copia incompleta…', 60000);
+    try { res = await buildBackup(true); } catch (e2) { toast('No se pudo hacer la copia: ' + e2.message, 5000); return; }
+  }
   try {
-    const { blob, manifest } = await buildBackup();
-    const chk = await readZip(blob); // verificación del ZIP recién generado
+    const { blob, manifest, fallos } = res;
+    const chk = await readZip(blob);
     if (chk.errores.length) throw new Error('La verificación ha fallado: ' + chk.errores[0]);
-    const name = `MiTaller_${todayISO()}.zip`; const file = new File([blob], name, { type: 'application/zip' });
+    const name = `MiTaller_${todayISO()}${fallos.length ? '_INCOMPLETA' : ''}.zip`; const file = new File([blob], name, { type: 'application/zip' });
     $('#toast').classList.add('hidden');
     let hecho = false;
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try { await navigator.share({ files: [file], title: 'Copia de Mi Taller' }); hecho = true; }
       catch (e) { if (e.name === 'AbortError') { toast('Copia cancelada'); return; } }
     }
-    if (!hecho) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); hecho = true; }
-    await setMeta('ultima_copia', new Date().toISOString()); await setMeta('cambios', 0);
-    toast(`Copia verificada: ${manifest.recuentos.intervenciones} intervenciones · ${manifest.recuentos.documentos} documentos`, 3500);
+    if (!hecho) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); }
+    if (!fallos.length) { await setMeta('ultima_copia', new Date().toISOString()); await setMeta('cambios', 0); }
+    toast(fallos.length ? `Copia INCOMPLETA guardada: faltan ${fallos.length} documento(s). La copia sigue pendiente.` : `Copia verificada: ${manifest.recuentos.intervenciones} intervenciones · ${manifest.recuentos.documentos} documentos`, 5000);
     go(S.tab);
   } catch (e) { toast('No se pudo hacer la copia: ' + e.message, 5000); }
 }
@@ -484,7 +711,8 @@ async function importZip(file) {
   const huellas = new Set((await all('documentos')).map(d => d.huella));
   const nuevasI = data.intervenciones.filter(i => !existentes.has(i.id)).length;
   const hayDatos = S.items.length > 0;
-  const txt = `Verificación correcta.<br><b>${data.intervenciones.length}</b> intervenciones · <b>${data.documentos.length}</b> documentos · ${eur(total)}` +
+  const aviso = data.incompleta ? `<br><br>⚠️ <b>Esta copia está marcada como INCOMPLETA</b>: le faltan ${data.documentos_omitidos?.length || '?'} documento(s).` : '';
+  const txt = `Verificación correcta.<br><b>${data.intervenciones.length}</b> intervenciones · <b>${data.documentos.length}</b> documentos · ${eur(total)}` + aviso +
     (hayDatos ? `<br><br>Ahora tienes ${S.items.length} intervenciones. <b>Sustituir</b> reemplaza todo por el contenido del archivo. <b>Añadir</b> solo incorpora lo que falta (${nuevasI} nuevas), sin duplicar.` : '');
   const ans = hayDatos ? await confirmBox('Restaurar copia', txt, 'Sustituir datos actuales', true, `Añadir sin duplicar (${nuevasI})`) : await confirmBox('Importar historial', txt, 'Importar');
   if (!ans) return;
@@ -492,14 +720,14 @@ async function importZip(file) {
   toast('Importando…', 60000);
   try {
     const vehs = [];
-    for (const v of data.vehiculos || []) { const o = { ...v }; if (v.foto && zip.file(v.foto)) o.foto_blob = new Blob([await zip.file(v.foto).async('arraybuffer')], { type: 'image/jpeg' }); delete o.foto; vehs.push(o); }
+    for (const v of data.vehiculos || []) { const o = { ...v }; if (v.foto && zip.file(v.foto)) o.foto_data = await zip.file(v.foto).async('arraybuffer'); delete o.foto; vehs.push(o); }
     const docs = []; let saltados = 0;
     for (const d of data.documentos) {
       const o = { ...d }; const isPdf = d.tipo === 'pdf';
-      o.blob = new Blob([await zip.file(d.archivo).async('arraybuffer')], { type: isPdf ? 'application/pdf' : 'image/jpeg' });
-      o.mini_blob = d.miniatura && zip.file(d.miniatura) ? new Blob([await zip.file(d.miniatura).async('arraybuffer')], { type: 'image/jpeg' }) : null;
-      o.huella = d.huella || await sha256(o.blob);
-      delete o.archivo; delete o.miniatura; docs.push(o);
+      o.data = await zip.file(d.archivo).async('arraybuffer'); o.mime = o.mime || (isPdf ? 'application/pdf' : 'image/jpeg');
+      o.mini_data = d.miniatura && zip.file(d.miniatura) ? await zip.file(d.miniatura).async('arraybuffer') : null;
+      o.huella = d.huella || await sha256(o.data);
+      delete o.archivo; delete o.miniatura; delete o.blob; delete o.mini_blob; docs.push(o);
     }
     const curV = replace ? [] : await all('vehiculos'); const cambiosPrev = await getMeta('cambios', 0);
     const stores = ['vehiculos', 'intervenciones', 'documentos', 'meta'];
@@ -511,7 +739,7 @@ async function importZip(file) {
     const vistos = replace ? new Set() : new Set(huellas);
     docs.forEach(d => { if (vistos.has(d.huella)) { saltados++; return; } vistos.add(d.huella); st('documentos').put(d); addD++; });
     if (data.lineas_originales?.length) st('meta').put({ k: 'lineas_originales', v: data.lineas_originales });
-    st('meta').put({ k: 'cambios', v: replace && data.tipo === 'copia' ? 0 : (cambiosPrev + addI + addD) });
+    st('meta').put({ k: 'cambios', v: replace && data.tipo === 'copia' && !data.incompleta ? 0 : (cambiosPrev + addI + addD) });
     await txDone(tx);
     if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
     await load(); $('#toast').classList.add('hidden'); go('inicio');
@@ -529,7 +757,9 @@ async function importZip(file) {
       if (reg.waiting && navigator.serviceWorker.controller) ask(reg.waiting);
       reg.addEventListener('updatefound', () => { const w = reg.installing; w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) ask(w); }); });
     }).catch(() => {});
-    let reloaded = false; navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded) { reloaded = true; location.reload(); } });
+    const habiaControl = !!navigator.serviceWorker.controller; let reloaded = false;
+    // Solo recarga al aplicar una actualización (no en la primera instalación).
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (habiaControl && !reloaded) { reloaded = true; location.reload(); } });
   }
 })();
-window.__mt = { S, kpis, costePorKm, all, buildBackup, readZip }; // para pruebas
+window.__mt = { S, kpis, costePorKm, all, buildBackup, readZip, checkDoc, APP_VERSION }; // para pruebas
