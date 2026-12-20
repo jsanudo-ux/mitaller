@@ -1,7 +1,7 @@
 /* Mi Taller — PWA personal de mantenimiento de vehículos.
    Datos locales (IndexedDB) y sincronización opcional privada (Firebase). */
 'use strict';
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const APP_LABEL = 'V1.2';
 const SCHEMA = 2;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
@@ -270,14 +270,16 @@ async function openDetail(id) {
     <div class="amount-big num">${eur(x.importe)}</div>
     <div style="font-size:19px;font-weight:600;margin:6px 0 16px">${esc(x.descripcion || '(sin descripción)')}</div>
     <div class="card pad"><dl class="kv"><dt>Kilometraje</dt><dd class="num">${kmf(x.km)}</dd><dt>Taller</dt><dd>${esc(x.taller || '—')}</dd><dt>Categoría</dt><dd>${esc(x.categoria || '—')}</dd></dl></div>
-    <h2>Facturas ${docs.length ? `<span class="sub">(${docs.length})</span>` : ''}</h2>
-    <div class="thumbs">${docs.map(thumb).join('') || '<div class="sub">Sin documentos</div>'}</div>
+    <h2>Documentos ${docs.length ? `<span class="sub">(${docs.length})</span>` : ''}</h2>
+    <div class="thumbs">${docs.map(thumb).join('')}<button type="button" class="addpage attach-tile" id="d-add" aria-label="Añadir documento"><span aria-hidden="true">+</span><small>Añadir</small></button></div>
     ${x.observaciones ? `<h2>Observaciones</h2><div class="card pad" style="white-space:pre-wrap">${esc(x.observaciones).replace(/ \| /g, '\n')}</div>` : ''}
     ${hist.length ? `<div class="hist">${hist.join('<br>')}</div>` : ''}
     <button class="btn danger" style="margin-top:28px" id="d-del">Eliminar intervención</button>`;
   sh.classList.remove('hidden'); sh.scrollTop = 0;
   $('#d-back').onclick = closeSheet;
   $('#d-edit').onclick = () => openForm(x, docs);
+  const add = $('#d-add');
+  add.onclick = () => chooseAttachment(files => addDetailFiles(id, files, sh, add));
   sh.querySelectorAll('.th[data-i]').forEach(b => b.onclick = () => openViewer(docs, +b.dataset.i));
   // Miniatura de PDF generada al vuelo (solo visualización; no se guarda nada).
   sh.querySelectorAll('[data-pdf]').forEach(async ph => {
@@ -405,8 +407,100 @@ function vAnadir() {
   $('#o-man').onclick = () => openForm();
 }
 function pickFiles(kind, cb) {
-  const inp = kind === 'camera' ? $('#in-camera') : $('#in-files');
+  const inp = kind === 'camera' ? $('#in-camera') : kind === 'photo' ? $('#in-photo') : $('#in-files');
   inp.value = ''; inp.onchange = () => { const f = [...inp.files]; if (f.length) cb(f); }; inp.click();
+}
+
+/* ---------- Adjuntar desde el detalle ---------- */
+function chooseAttachment(onFiles) {
+  if ($('.attach-modal')) return;
+  const m = document.createElement('div'); m.className = 'modal attach-modal';
+  m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="Añadir documento">
+    <b style="font-size:18px">Añadir documento</b>
+    <div class="acts mt">
+      <button class="btn primary" data-pick="camera">Fotografiar</button>
+      <button class="btn ghost" data-pick="photo">Elegir foto</button>
+      <button class="btn ghost" data-pick="files">PDF o archivo</button>
+      <button class="btn ghost" data-pick="cancel">Cancelar</button>
+    </div></div>`;
+  m.onclick = e => {
+    const kind = e.target.closest('[data-pick]')?.dataset.pick;
+    if (!kind && e.target !== m) return;
+    m.remove();
+    // Llamar al selector directamente desde el toque del usuario (Safari/iOS).
+    if (kind && kind !== 'cancel') pickFiles(kind, onFiles);
+  };
+  document.body.appendChild(m);
+}
+
+// Solo añade documentos nuevos: nunca edita ni reescribe los registros existentes.
+async function appendInterventionDocs(id, processed) {
+  if (!processed.length) return {added:0, duplicate:0};
+  const tx = db.transaction(['intervenciones','documentos','meta'], 'readwrite');
+  const done = txDone(tx);
+  const ds = tx.objectStore('documentos'), meta = tx.objectStore('meta');
+  let added = 0, duplicate = 0, failure;
+  // En Safari, encolar todas las escrituras dentro del último callback IDB,
+  // sin esperar promesas externas que puedan cerrar la transacción.
+  const reads = [
+    tx.objectStore('intervenciones').get(id),
+    ds.index('intervencion_id').getAll(id),
+    meta.get('cambios'),
+    ...processed.map(d => ds.index('huella').getAll(d.huella))
+  ];
+  let remaining = reads.length;
+  reads.forEach(r => r.onsuccess = () => {
+    if (--remaining !== 0) return;
+    try {
+      const [rec, docs, changes, ...matches] = reads.map(r => r.result);
+      if (!rec) throw new Error('La intervención ya no existe');
+      let page = Math.max(0, ...docs.map(d => d.pagina || 0));
+      const seen = new Set(), now = new Date().toISOString();
+      processed.forEach((d,i) => {
+        if (matches[i].length || seen.has(d.huella)) { duplicate++; return; }
+        seen.add(d.huella);
+        ds.add({...d, id:uuid(), intervencion_id:id, pagina:++page, creado:now});
+        added++;
+      });
+      if (added) {
+        syncedMeta(tx);
+        meta.put({k:'cambios',v:(changes?.v || 0)+1});
+      }
+    } catch (e) { failure = e; tx.abort(); }
+  }); // Un error de lectura o escritura aborta la transacción completa por defecto.
+  try { await done; } catch (e) { throw failure || e; }
+  if (added) cloudChanged();
+  return {added, duplicate};
+}
+async function addDetailFiles(id, files, sh, add) {
+  if (!add.isConnected || add.disabled || !files.length) return;
+  const controls = [add, ...sh.querySelectorAll('#d-back,#d-edit,#d-del,.th[data-i]')];
+  controls.forEach(b => b.disabled = true);
+  add.setAttribute('aria-busy','true'); add.querySelector('small').textContent = 'Añadiendo…';
+  let failed = 0; const processed = [];
+  try {
+    for (const f of files) {
+      try { processed.push(await processFile(f)); }
+      catch { failed++; }
+    }
+    const result = await appendInterventionDocs(id, processed);
+    if (result.added) {
+      await load(); go(S.tab);
+      await openDetail(id);
+    }
+    const summary = [
+      result.added ? (result.added === 1 ? 'Documento añadido' : result.added + ' documentos añadidos') : '',
+      result.duplicate ? (result.duplicate === 1 ? 'Documento repetido (no añadido)' : result.duplicate + ' repetidos (no añadidos)') : '',
+      failed ? (failed === 1 ? 'No se pudo leer un archivo' : 'No se pudieron leer ' + failed + ' archivos') : ''
+    ].filter(Boolean).join(' · ');
+    toast(summary || 'No se añadió ningún documento', 4500);
+  } catch (e) { toast('No se pudo añadir: '+e.message, 5000); }
+  finally {
+    if (add.isConnected) {
+      controls.forEach(b => b.disabled = false);
+      add.removeAttribute('aria-busy'); add.querySelector('small').textContent = 'Añadir';
+    }
+  }
 }
 
 /* ---------- Formulario (alta / edición) ---------- */
@@ -414,21 +508,23 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
   const edit = !!x; x = x || { fecha: todayISO() };
   const k = kpis();
   const talleres = [...new Set(S.items.map(i => (i.taller || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
-  let keep = existingDocs.slice(); const removed = []; const pending = [];
+  let keep = existingDocs.slice(); const removed = []; const pending = []; let busy = false;
   const sh = $('#sheet');
   sh.innerHTML = `<div class="bar"><button id="f-cancel">Cancelar</button><span class="ttl">${edit ? 'Editar' : 'Nuevo mantenimiento'}</span><span style="width:70px"></span></div>
     <form class="form" id="frm" autocomplete="off" novalidate>
+      <div class="form-scroll">
       <div class="two"><div><label>Fecha *</label><input type="date" name="fecha" required value="${esc(x.fecha)}"></div>
       <div><label>Kilometraje</label><input name="km" inputmode="numeric" placeholder="${k.ultimo ? group3(String(k.ultimo.km)) : 'Opcional'}" value="${x.km != null ? group3(String(x.km)) : ''}"></div></div>
       ${k.ultimo && !edit ? `<div class="hint">Último registrado: ${kmf(k.ultimo.km)} (${fdate(k.ultimo.fecha)})</div>` : ''}
       <label>Taller</label><input name="taller" list="dl-t" placeholder="Opcional" value="${esc(x.taller || '')}"><datalist id="dl-t">${talleres.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
       <label>Descripción</label><textarea name="descripcion" placeholder="Trabajo realizado">${esc(x.descripcion || '')}</textarea>
       <label>Importe total (IVA incluido) *</label><input name="importe" inputmode="decimal" placeholder="0,00 €" value="${x.importe != null ? String(x.importe.toFixed(2)).replace('.', ',') : ''}">
-      <label>Facturas</label><div class="thumbs" id="f-docs"></div>
+      <label>Documentos</label><div class="thumbs" id="f-docs"></div>
       <div class="two mt"><button type="button" class="btn ghost small" id="f-cam" style="width:100%">📷 Fotografiar</button><button type="button" class="btn ghost small" id="f-file" style="width:100%">📄 Archivo</button></div>
       <details class="more" ${x.categoria || x.observaciones ? 'open' : ''}><summary>Categoría y observaciones</summary>
         <label>Categoría</label><select name="categoria"><option value="">Sin categoría</option>${CATEGORIAS.map(c => `<option ${x.categoria === c ? 'selected' : ''}>${c}</option>`).join('')}</select>
         <label>Observaciones</label><textarea name="observaciones" placeholder="Opcional">${esc(x.observaciones || '')}</textarea></details>
+      </div>
       <div class="savebar"><button class="btn primary" type="submit" id="f-save">Guardar</button></div>
     </form>`;
   sh.classList.remove('hidden'); sh.scrollTop = 0;
@@ -436,9 +532,13 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
     const box = $('#f-docs'); const list = [...keep.map(d => ({ d, src: 'k' })), ...pending.map(d => ({ d, src: 'p' }))];
     box.innerHTML = list.map((o, i) => { const m = docMini(o.d); return `<div class="th">${m ? `<img src="${objURL(m)}" alt="">` : '<span>PDF</span>'}<span class="pg">${i + 1}</span><button type="button" class="x" data-i="${i}">×</button></div>`; }).join('') +
       (list.length ? '' : '<div class="sub">Sin documentos</div>');
-    box.querySelectorAll('.x').forEach(b => b.onclick = () => { const o = list[+b.dataset.i]; if (o.src === 'k') { keep = keep.filter(d => d !== o.d); removed.push(o.d); } else pending.splice(pending.indexOf(o.d), 1); drawDocs(); });
+    box.querySelectorAll('.x').forEach(b => b.onclick = () => { if(busy)return; const o = list[+b.dataset.i]; if (o.src === 'k') { keep = keep.filter(d => d !== o.d); removed.push(o.d); } else pending.splice(pending.indexOf(o.d), 1); drawDocs(); });
   };
   const addFiles = async files => {
+    if (busy) return;
+    busy = true;
+    const controls = ['f-save','f-cancel','f-cam','f-file'].map(id=>$('#'+id));
+    controls.forEach(b=>b.disabled=true);
     for (const f of files) {
       try {
         const d = await processFile(f);
@@ -450,14 +550,15 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
         pending.push(d);
       } catch (e) { toast('No se pudo leer ' + (f.name || 'el archivo') + ': ' + e.message, 4000); }
     }
+    busy = false; controls.forEach(b=>b.disabled=false);
     drawDocs();
   };
-  drawDocs(); if (newFiles.length) await addFiles(newFiles);
+  drawDocs();
   $('#f-cancel').onclick = closeSheet;
   $('#f-cam').onclick = () => pickFiles('camera', addFiles);
   $('#f-file').onclick = () => pickFiles('files', addFiles);
   $('#frm').onsubmit = async e => {
-    e.preventDefault(); const fd = new FormData(e.target);
+    e.preventDefault(); if(busy || $('#f-save').disabled)return; const fd = new FormData(e.target);
     const fecha = fd.get('fecha'); const km = parseNum(fd.get('km')); const importe = parseNum(fd.get('importe'));
     if (!fecha) return toast('La fecha es obligatoria');
     if (Number.isNaN(km) || (km != null && km < 0)) return toast('Kilometraje no válido');
@@ -481,6 +582,7 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
     if (edit) { go(S.tab); openDetail(rec.id); } else go(S.tab === 'anadir' ? 'inicio' : S.tab);
     toast(edit ? 'Cambios guardados' : 'Mantenimiento guardado');
   };
+  if (newFiles.length) await addFiles(newFiles);
 }
 
 /* ---------- Estadísticas ---------- */

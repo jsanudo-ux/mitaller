@@ -98,7 +98,19 @@ details.more{margin-top:14px} details.more summary{color:var(--accent);font-weig
 .th .x{position:absolute;top:4px;right:4px;width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:16px;line-height:26px;text-align:center}
 .th .pg{position:absolute;left:4px;bottom:4px;background:rgba(0,0,0,.6);color:#fff;font-size:11px;padding:1px 6px;border-radius:6px}
 .addpage{width:84px;height:110px;border-radius:10px;border:2px dashed var(--line);color:var(--sub);display:grid;place-items:center;font-size:13px;text-align:center}
-.savebar{position:sticky;bottom:calc(var(--safe-b) + 92px);margin-top:18px;z-index:5}
+.attach-tile{border-color:var(--line);display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;color:var(--sub)}
+.attach-tile > span{font-size:32px;font-weight:400;line-height:1;color:var(--accent)}
+.attach-tile small{font-size:12px}
+.attach-tile:active{background:var(--field)}
+button:disabled{opacity:.55;cursor:default}
+.savebar{margin-top:18px}
+/* Formulario con zona de scroll propia y pie de guardado separado, no superpuesto. */
+.sheet:has(> #frm){display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
+.sheet:has(> #frm) > .bar{flex:none;position:relative}
+#frm{display:flex;flex-direction:column;flex:1;min-height:0}
+#frm .form-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-bottom:12px}
+#frm .savebar{flex:none;margin-top:0;padding:10px 0 calc(var(--safe-b) + 12px);background:var(--bg);border-top:1px solid var(--line)}
+/* Fallback para navegadores sin :has: Guardar permanece en el flujo, nunca encima de otros botones. */
 
 /* Detalle */
 .kv{display:grid;grid-template-columns:auto 1fr;gap:10px 16px;font-size:15px}
