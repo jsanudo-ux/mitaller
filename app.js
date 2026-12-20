@@ -1,9 +1,9 @@
 /* Mi Taller V1.0 — PWA personal de mantenimiento de vehículos.
    Datos solo en este dispositivo (IndexedDB). Sin servidores, sin cuentas. */
 'use strict';
-const APP_VERSION = '1.0.1';
-const APP_LABEL = 'V1.0 R1 — Integridad documental';
-const SCHEMA = 1;
+const APP_VERSION = '1.1.0';
+const APP_LABEL = 'V1.1';
+const SCHEMA = 2;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
 
 /* ---------- Utilidades ---------- */
@@ -48,15 +48,16 @@ const freeURLs = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; }
 let db;
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('mitaller', 1);
+    const r = indexedDB.open('mitaller', 2);
     r.onupgradeneeded = e => { // Solo crea; nunca borra datos en actualizaciones.
       const d = r.result;
       if (!d.objectStoreNames.contains('vehiculos')) d.createObjectStore('vehiculos', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('intervenciones')) d.createObjectStore('intervenciones', { keyPath: 'id' }).createIndex('fecha', 'fecha');
       if (!d.objectStoreNames.contains('documentos')) { const s = d.createObjectStore('documentos', { keyPath: 'id' }); s.createIndex('intervencion_id', 'intervencion_id'); s.createIndex('huella', 'huella'); }
       if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'k' });
+      for (const n of EXTRAS) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n, {keyPath:'id'});
     };
-    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); res(r.result); }; r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error('Cierra otras ventanas de Mi Taller y vuelve a abrirla.'));
   });
 }
 const P = req => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
@@ -75,7 +76,8 @@ async function load() {
   const vs = await all('vehiculos'); S.vehiculo = vs[0] || null;
   S.items = (await all('intervenciones')).sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.creado || '').localeCompare(a.creado || ''));
   const docs = await new Promise(res => { const out = {}; const r = store('documentos').index('intervencion_id').openKeyCursor(); r.onsuccess = () => { const c = r.result; if (!c) return res(out); out[c.key] = (out[c.key] || 0) + 1; c.continue(); }; });
-  S.docCount = docs;
+  S.docCount = docs; S.extras = await all('extras');
+  const ficha = techRecord(); if (ficha && S.vehiculo) { S.vehiculo.nombre = [ficha.marca, ficha.modelo, ficha.version].filter(Boolean).join(' ') || S.vehiculo.nombre; S.vehiculo.matricula = ficha.matricula || S.vehiculo.matricula; S.vehiculo.anio = ficha.anio || S.vehiculo.anio; }
 }
 
 /* ---------- Cálculos ---------- */
@@ -83,7 +85,7 @@ function kpis() {
   const it = S.items, year = String(new Date().getFullYear());
   const total = round2(it.reduce((s, x) => s + (x.importe || 0), 0));
   const anio = round2(it.filter(x => x.fecha.startsWith(year)).reduce((s, x) => s + (x.importe || 0), 0));
-  const conKm = it.filter(x => x.km != null).sort((a, b) => a.fecha.localeCompare(b.fecha));
+  const conKm = allKm();
   const ultimo = conKm[conKm.length - 1] || null;
   return { total, anio, year, ultimo, conKm };
 }
@@ -96,6 +98,8 @@ function costePorKm() {
   return { desde: a, hasta: b, dkm, coste, valor: coste / dkm };
 }
 const tallerKey = t => (t || '').trim().toLowerCase();
+const NO_TALLER = '__sin_taller__';
+const workshopFilter = t => tallerKey(t) || NO_TALLER;
 
 /* ---------- Navegación ---------- */
 function go(tab) {
@@ -110,7 +114,7 @@ document.getElementById('tabbar').addEventListener('click', e => { const b = e.t
 async function backupStatus() {
   const cambios = await getMeta('cambios', 0), ultima = await getMeta('ultima_copia', null);
   const dias = ultima ? Math.floor((Date.now() - new Date(ultima).getTime()) / 864e5) : null;
-  return { cambios, ultima, dias, pendiente: S.items.length > 0 && (cambios > 0 || dias == null || dias > 30) };
+  return { cambios, ultima, dias, pendiente: !!S.vehiculo && (cambios > 0 || dias == null || dias > 30) };
 }
 async function vInicio() {
   const v = $('#view');
@@ -132,22 +136,23 @@ async function vInicio() {
   const ult = S.items.slice(0, 4);
   v.innerHTML = `
     <div class="brand"><div class="logo">Mi <i>Taller</i></div></div>
-    <div class="hero">${foto ? `<img src="${foto}" alt="">` : ''}
+    <div class="hero" id="ex-tech" role="button" tabindex="0" aria-label="Abrir ficha del vehículo">${foto ? `<img src="${foto}" alt="">` : ''}
       <div class="cap"><b>${esc(S.vehiculo?.nombre || 'Mi coche')}</b>
       <span style="opacity:.8;font-size:14px">${esc([S.vehiculo?.motor, S.vehiculo?.anio].filter(Boolean).join(' · '))}</span><br>
-      ${S.vehiculo?.matricula ? `<span class="plate">${esc(S.vehiculo.matricula.replace(/^(\d{4})/, '$1 '))}</span>` : ''}</div></div>
+      ${S.vehiculo?.matricula ? `<span class="plate">${esc(S.vehiculo.matricula.replace(/^(\d{4})/, '$1 '))}</span>` : ''}</div><span class="hero-link">Ficha del vehículo ›</span></div>
     ${bs.pendiente ? `<div class="banner"><div class="t"><b>Copia pendiente</b>${bs.ultima ? (bs.cambios ? `${bs.cambios} cambio${bs.cambios>1?'s':''} sin copia` : `Última copia hace ${bs.dias} días`) : 'Aún no has hecho ninguna copia'}</div><button class="btn primary small" id="b-copia">Copiar</button></div>` : ''}
     <div class="card pad km"><div><div class="sub">Último kilometraje</div><div class="v num">${k.ultimo ? group3(String(k.ultimo.km)) : '—'} <span style="font-size:18px;font-weight:600">km</span></div></div>
-      <div class="sub" style="text-align:right">${k.ultimo ? fdate(k.ultimo.fecha) : ''}</div></div>
+      <div class="sub" style="text-align:right">${k.ultimo ? fdate(k.ultimo.fecha) : ''}<br><button class="extra-action" id="ex-km-home">Actualizar</button><br><button class="extra-action muted" id="ex-km-history">Ver lecturas</button></div></div>
     <div class="grid2">
       <div class="card pad stat"><div class="l">Gasto histórico</div><div class="v num">${eur(k.total)}</div></div>
       <div class="card pad stat"><div class="l">Gasto ${k.year}</div><div class="v num">${eur(k.anio)}</div></div>
     </div>
+    ${homeExtrasHTML()}
     <h2>Últimas intervenciones</h2>
     <div class="card"><ul class="list">${ult.map(rowHTML).join('') || '<li class="empty">Sin intervenciones</li>'}</ul></div>
     <button class="btn primary mt" id="b-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Añadir mantenimiento</button>
     <p class="sub version" style="text-align:center;margin-top:18px;font-size:12px">Mi Taller ${APP_LABEL} · ${APP_VERSION}</p>`;
-  bindRows(v);
+  bindRows(v); bindHomeExtras();
   $('#b-add').onclick = () => go('anadir');
   if ($('#b-copia')) $('#b-copia').onclick = () => doBackup();
 }
@@ -163,7 +168,7 @@ function bindRows(el) { el.querySelectorAll('.row[data-id]').forEach(r => r.oncl
 function vHistorial() {
   const v = $('#view');
   const anios = [...new Set(S.items.map(x => x.fecha.slice(0, 4)))].sort().reverse();
-  const talleres = {}; S.items.forEach(x => { if (x.taller) talleres[tallerKey(x.taller)] ??= x.taller.trim(); });
+  const talleres = Object.create(null); S.items.forEach(x => { talleres[workshopFilter(x.taller)] ??= (x.taller || '').trim() || 'Sin taller'; });
   const tl = Object.entries(talleres).sort((a, b) => a[1].localeCompare(b[1], 'es'));
   v.innerHTML = `<h1>Historial</h1>
     <div class="search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" style="opacity:.5"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
@@ -174,7 +179,7 @@ function vHistorial() {
     <div id="res"></div>`;
   const draw = () => {
     const q = S.q.trim().toLowerCase();
-    const f = S.items.filter(x => (!S.filtroAnio || x.fecha.startsWith(S.filtroAnio)) && (!S.filtroTaller || tallerKey(x.taller) === S.filtroTaller) &&
+    const f = S.items.filter(x => (!S.filtroAnio || x.fecha.startsWith(S.filtroAnio)) && (!S.filtroTaller || workshopFilter(x.taller) === S.filtroTaller) &&
       (!q || (x.descripcion || '').toLowerCase().includes(q) || (x.taller || '').toLowerCase().includes(q)));
     const by = {}; f.forEach(x => (by[x.fecha.slice(0, 4)] ??= []).push(x));
     $('#res').innerHTML = Object.keys(by).sort().reverse().map(y => `<div class="yearhead"><div>${y}</div><span class="num">${eur(by[y].reduce((s, x) => s + x.importe, 0))}</span></div>
@@ -481,24 +486,25 @@ function vEstadisticas() {
   if (!S.items.length) { v.innerHTML = '<h1>Estadísticas</h1><div class="empty">Aún no hay datos</div>'; return; }
   const ys = S.items.map(x => +x.fecha.slice(0, 4)); const y0 = Math.min(...ys), y1 = Math.max(...ys);
   const porAnio = []; for (let y = y0; y <= y1; y++) porAnio.push({ y, v: round2(S.items.filter(x => x.fecha.startsWith(String(y))).reduce((s, x) => s + x.importe, 0)) });
-  const tall = {}; S.items.forEach(x => { const key = tallerKey(x.taller) || '—'; tall[key] ??= { n: (x.taller || 'Sin taller').trim(), v: 0, c: 0 }; tall[key].v += x.importe; tall[key].c++; });
+  const tall = Object.create(null); S.items.forEach(x => { const key = workshopFilter(x.taller); tall[key] ??= { key, n: (x.taller || '').trim() || 'Sin taller', v: 0, c: 0 }; tall[key].v += x.importe; tall[key].c++; });
   const tl = Object.values(tall).sort((a, b) => b.v - a.v); const tmax = tl[0]?.v || 1;
   const cpk = costePorKm();
   v.innerHTML = `<h1>Estadísticas</h1>
     <div class="grid2"><div class="card pad stat"><div class="l">Gasto histórico</div><div class="v num">${eur(k.total)}</div><div class="sub">${S.items.length} intervenciones</div></div>
     <div class="card pad stat"><div class="l">Coste por km</div><div class="v num">${cpk ? cpk.valor.toFixed(3).replace('.', ',') + ' €' : '—'}</div><div class="sub">${cpk ? 'por kilómetro' : 'Datos insuficientes'}</div></div></div>
     ${cpk ? `<div class="legend" style="margin:8px 4px 0">Periodo ${fdate(cpk.desde.fecha)} – ${fdate(cpk.hasta.fecha)} · ${kmf(cpk.dkm)} recorridos · ${eur(cpk.coste)} en intervenciones posteriores a la primera lectura y hasta la última.</div>` : ''}
-    <h2>Gasto por año</h2><div class="card pad">${barChartYears(porAnio)}</div>
-    <h2>Gasto por taller</h2><div class="card pad bars">${tl.map(t => `<div class="b"><div class="n">${esc(t.n)}</div><div class="track"><div class="fill" style="width:${(t.v / tmax * 100).toFixed(1)}%"></div></div><div class="num">${eur0(t.v)}</div></div>`).join('')}
-      <div class="legend">Los talleres se agrupan por su nombre tal como está escrito.</div></div>
-    <h2>Evolución del kilometraje</h2><div class="card pad">${kmChart(k.conKm)}<div class="legend">Solo lecturas reales (${k.conKm.length} de ${S.items.length} intervenciones tienen kilometraje).</div></div>`;
+    <h2>Gasto por año</h2><div class="card pad">${barChartYears(porAnio)}<div id="year-selection"></div></div>
+    <h2>Gasto por taller</h2><div class="card pad bars">${tl.map(t => `<button class="b stat-select" data-workshop="${esc(t.key)}"><div class="n">${esc(t.n)}</div><div class="track"><div class="fill" style="width:${(t.v / tmax * 100).toFixed(1)}%"></div></div><div class="num">${eur0(t.v)}</div></button>`).join('')}
+      <div id="workshop-selection"></div><div class="legend">Los talleres se agrupan por su nombre tal como está escrito.</div></div>
+    <h2>Evolución del kilometraje</h2><div class="card pad">${kmChart(k.conKm)}<div class="legend">Solo lecturas reales (${k.conKm.length} en total, ${manualKm().length} manuales).</div></div>`;
+  bindStats(porAnio,tl);
 }
 function barChartYears(d) {
   const W = 340, H = 180, pl = 4, pb = 22, pt = 18, max = Math.max(...d.map(x => x.v), 1), bw = (W - pl * 2) / d.length;
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Gasto por año">${d.map((x, i) => { const h = (H - pb - pt) * x.v / max, xx = pl + i * bw;
-    return `<rect x="${(xx + bw * .18).toFixed(1)}" y="${(H - pb - h).toFixed(1)}" width="${(bw * .64).toFixed(1)}" height="${Math.max(h, x.v ? 1 : 0).toFixed(1)}" rx="3" fill="${x.y === new Date().getFullYear() ? 'var(--accent)' : 'currentColor'}" opacity="${x.y === new Date().getFullYear() ? 1 : .78}"><title>${x.y}: ${eur(x.v)}</title></rect>
+    return `<g data-year="${x.y}" role="button" tabindex="0" aria-label="${x.y}: ${eur(x.v)}"><rect class="year-hit" x="${xx.toFixed(1)}" y="0" width="${bw.toFixed(1)}" height="${H}" fill="transparent"/><rect class="year-bar" x="${(xx + bw * .18).toFixed(1)}" y="${(H - pb - h).toFixed(1)}" width="${(bw * .64).toFixed(1)}" height="${Math.max(h, x.v ? 1 : 0).toFixed(1)}" rx="3" fill="${x.y === new Date().getFullYear() ? 'var(--accent)' : 'currentColor'}" opacity="${x.y === new Date().getFullYear() ? 1 : .78}"><title>${x.y}: ${eur(x.v)}</title></rect>
       <text x="${(xx + bw / 2).toFixed(1)}" y="${H - 6}" font-size="9" text-anchor="middle" fill="var(--sub)">${String(x.y).slice(2)}</text>
-      ${x.v === max ? `<text x="${(xx + bw / 2).toFixed(1)}" y="${(H - pb - h - 5).toFixed(1)}" font-size="9.5" text-anchor="middle" font-weight="700" fill="currentColor">${eur0(x.v)}</text>` : ''}`; }).join('')}</svg>
+      ${x.v === max ? `<text x="${(xx + bw / 2).toFixed(1)}" y="${(H - pb - h - 5).toFixed(1)}" font-size="9.5" text-anchor="middle" font-weight="700" fill="currentColor">${eur0(x.v)}</text>` : ''}</g>`; }).join('')}</svg>
     <div class="legend">Máximo: ${d.reduce((a, b) => b.v > a.v ? b : a).y}. Toca una barra para ver el importe (año actual en rojo).</div>`;
 }
 function kmChart(pts) {
@@ -507,7 +513,7 @@ function kmChart(pts) {
   const t = p => new Date(p.fecha).getTime(); const t0 = t(pts[0]), t1 = t(pts[pts.length - 1]);
   const k0 = Math.floor(Math.min(...pts.map(p => p.km)) / 50000) * 50000, k1 = Math.ceil(Math.max(...pts.map(p => p.km)) / 50000) * 50000;
   const X = p => pl + (W - pl - pr) * (t(p) - t0) / (t1 - t0 || 1), Y = km => pt + (H - pt - pb) * (1 - (km - k0) / (k1 - k0 || 1));
-  const ticks = []; for (let kk = k0; kk <= k1; kk += 50000) ticks.push(kk);
+  const ticks = []; const step=Math.max(50000,Math.ceil((k1-k0)/350000)*50000); for (let kk = k0; kk <= k1; kk += step) ticks.push(kk);
   const yrs = [...new Set(pts.map(p => p.fecha.slice(0, 4)))];
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Evolución del kilometraje">
     ${ticks.map(kk => `<line x1="${pl}" x2="${W - pr}" y1="${Y(kk)}" y2="${Y(kk)}" stroke="var(--line)"/><text x="${pl - 4}" y="${Y(kk) + 3}" font-size="9" text-anchor="end" fill="var(--sub)">${kk / 1000}k</text>`).join('')}
@@ -520,9 +526,9 @@ function kmChart(pts) {
 async function vCopia() {
   const bs = await backupStatus(); const est = navigator.storage?.estimate ? await navigator.storage.estimate() : null;
   const persist = navigator.storage?.persisted ? await navigator.storage.persisted() : null;
-  const nd = Object.values(S.docCount).reduce((a, b) => a + b, 0);
+  const nd = Object.values(S.docCount).reduce((a, b) => a + b, 0); const ne = (await all('extra_docs')).length;
   $('#view').innerHTML = `<h1>Copia</h1>
-    <div class="card pad"><dl class="kv"><dt>Intervenciones</dt><dd class="num">${S.items.length}</dd><dt>Documentos</dt><dd class="num">${nd}</dd>
+    <div class="card pad"><dl class="kv"><dt>Intervenciones</dt><dd class="num">${S.items.length}</dd><dt>Facturas</dt><dd class="num">${nd}</dd><dt>Otros documentos</dt><dd class="num">${ne}</dd>
       <dt>Última copia</dt><dd>${bs.ultima ? fdate(bs.ultima.slice(0, 10)) : 'Nunca'}</dd><dt>Cambios sin copia</dt><dd class="num">${bs.cambios}</dd>
       ${est ? `<dt>Espacio usado</dt><dd class="num">${(est.usage / 1048576).toFixed(1).replace('.', ',')} MB</dd>` : ''}
       <dt>Almacenamiento persistente</dt><dd>${persist == null ? '—' : persist ? 'Sí' : 'No concedido'}</dd></dl></div>
@@ -569,15 +575,15 @@ async function openDiagnostico() {
   sh.innerHTML = `<div class="bar"><button id="g-x">‹ Atrás</button><span class="ttl">Comprobar documentos</span><span style="width:60px"></span></div>
     <p class="sub">Solo lectura: no se modifica ningún dato. ${APP_LABEL} · ${APP_VERSION}</p><div id="g-out" class="card pad">Comprobando…</div><div id="g-zip"></div>`;
   sh.classList.remove('hidden'); $('#g-x').onclick = closeSheet;
-  const docs = await all('documentos'); const its = Object.fromEntries((await all('intervenciones')).map(i => [i.id, i]));
+  const docs = [...await all('documentos'), ...await all('extra_docs')]; const its = Object.fromEntries((await all('intervenciones')).map(i => [i.id, i])); const ex=Object.fromEntries((await all('extras')).map(i=>[i.id,i]));
   const res = []; let k = 0;
-  for (const d of docs) { res.push(Object.assign(await checkDoc(d), { doc: d, it: its[d.intervencion_id] })); $('#g-out').textContent = `Comprobando ${++k} de ${docs.length}…`; }
+  for (const d of docs) { res.push(Object.assign(await checkDoc(d), { doc: d, it: its[d.intervencion_id], owner: ex[d.owner_id] })); $('#g-out').textContent = `Comprobando ${++k} de ${docs.length}…`; }
   let foto = 'sin foto'; const v = S.vehiculo;
   if (v) { const fb = vehFoto(v); if (fb) { try { const b = await fb.arrayBuffer(); foto = b.byteLength ? 'correcta' : 'vacía'; } catch { foto = 'inaccesible'; } } }
   const cnt = st => res.filter(r => r.estado === st).length;
   const problemas = res.filter(r => r.estado !== 'correcto');
   const multi = res.filter(r => r.paginas > 1);
-  const linea = r => `<li class="row" style="align-items:flex-start"><div class="main"><div class="t1" style="white-space:normal">${r.it ? fdate(r.it.fecha) + ' · ' + esc(r.it.descripcion || '') : 'Intervención desconocida'}</div>
+  const linea = r => `<li class="row" style="align-items:flex-start"><div class="main"><div class="t1" style="white-space:normal">${r.it ? fdate(r.it.fecha) + ' · ' + esc(r.it.descripcion || '') : r.owner ? esc(r.owner.kind === 'poliza' ? 'Seguro · '+r.owner.compania : 'Ficha del vehículo') : 'Documento sin vínculo'}</div>
       <div class="t2" style="white-space:normal">Pág. ${r.doc.pagina || '?'} · ${r.doc.tipo === 'pdf' ? 'PDF' : 'Imagen'} · ${esc(r.formato)}${r.bytes != null ? ' · ' + Math.round(r.bytes / 1024) + ' KB' : ''}<br>${esc(r.detalle)}</div></div>
       <div style="color:${ESTADOS[r.estado][1]};font-weight:600;font-size:13px;text-align:right">${ESTADOS[r.estado][0]}</div></li>`;
   $('#g-out').outerHTML = `<div class="card pad"><dl class="kv">
@@ -600,7 +606,7 @@ async function compararZip(file, problemas) {
   const box = $('#g-zip'); box.innerHTML = '<p class="sub mt">Verificando ZIP…</p>';
   const r = await readZip(file);
   if (!r.data) { box.innerHTML = `<p class="sub mt">ZIP no válido: ${esc(r.errores[0])}</p>`; return; }
-  const porId = Object.fromEntries((r.data.documentos || []).map(d => [d.id, d]));
+  const porId = Object.fromEntries([...(r.data.documentos || []), ...(r.data.documentos_extra || [])].map(d => [d.id, d]));
   const filas = [];
   for (const p of problemas) {
     const z = porId[p.id]; let estado;
@@ -620,37 +626,39 @@ async function compararZip(file, problemas) {
 async function buildBackup(permitirIncompleta = false) {
   const zip = new JSZip(); const hashes = {}; const fallos = [];
   const add = async (path, bytes) => { zip.file(path, bytes, { binary: true }); hashes[path] = await sha256(bytes); };
-  const vehiculos = await all('vehiculos'), its = await all('intervenciones'), docs = await all('documentos');
+  const readTx = db.transaction(['vehiculos','intervenciones','documentos','extras','extra_docs','meta'],'readonly');
+  const [vehiculos,its,docs,extras,extraDocs,lineas] = await Promise.all(['vehiculos','intervenciones','documentos','extras','extra_docs'].map(n=>P(readTx.objectStore(n).getAll())).concat(P(readTx.objectStore('meta').get('lineas_originales'))));
   const itsById = Object.fromEntries(its.map(i => [i.id, i]));
   const vOut = [];
-  for (const v of vehiculos) { const o = { ...v }; delete o.foto_blob; delete o.foto_data; const fb = vehFoto(v);
+  for (const v of vehiculos) { const o = { ...v }; delete o.foto_blob; delete o.foto_data; delete o.foto; const fb = vehFoto(v);
     if (fb) { try { const b = await fb.arrayBuffer(); if (!b.byteLength) throw new Error('vacía'); o.foto = `vehiculo/${v.id}.jpg`; await add(o.foto, b); }
       catch (e) { fallos.push({ id: v.id, que: 'Foto del vehículo', motivo: 'inaccesible' }); } }
     vOut.push(o); }
   const dOut = [];
-  for (const d of docs) {
+  for (const d of [...docs,...extraDocs]) {
     let bytes;
     try { bytes = await readDocBytes(d); if (!bytes.byteLength) throw Object.assign(new Error('vacío'), { tipo: 'danado' });
       if (d.huella && await sha256(bytes) !== d.huella) throw Object.assign(new Error('no coincide con su huella'), { tipo: 'danado' }); }
     catch (e) { const it = itsById[d.intervencion_id]; fallos.push({ id: d.id, que: (it ? fdate(it.fecha) + ' · ' + (it.descripcion || '') : 'Documento') + ' (pág. ' + (d.pagina || '?') + ')', motivo: e.tipo === 'danado' ? 'dañado' : 'inaccesible', intervencion_id: d.intervencion_id }); continue; }
     const o = { ...d }; delete o.blob; delete o.mini_blob; delete o.data; delete o.mini_data;
-    o.archivo = `documentos/${d.id}.${d.tipo === 'pdf' ? 'pdf' : 'jpg'}`; await add(o.archivo, bytes);
+    o.archivo = `${d.owner_id?'documentos_extra':'documentos'}/${d.id}.${d.tipo === 'pdf' ? 'pdf' : 'jpg'}`; await add(o.archivo, bytes);
     let mini = null; try { mini = await readMiniBytes(d); } catch {}
-    if (mini && mini.byteLength) { o.miniatura = `documentos/${d.id}_mini.jpg`; await add(o.miniatura, mini); } else o.miniatura = null;
+    if (mini && mini.byteLength) { o.miniatura = `${d.owner_id?'documentos_extra':'documentos'}/${d.id}_mini.jpg`; await add(o.miniatura, mini); } else o.miniatura = null;
     dOut.push(o);
   }
   if (fallos.length && !permitirIncompleta) { const e = new Error('Copia incompleta'); e.fallos = fallos; throw e; }
   const data = { app: 'Mi Taller', tipo: 'copia', schema_version: SCHEMA, app_version: APP_VERSION, generado: new Date().toISOString(),
     incompleta: fallos.length > 0, documentos_omitidos: fallos,
-    vehiculos: vOut, intervenciones: its, documentos: dOut, lineas_originales: await getMeta('lineas_originales', []) };
+    vehiculos: vOut, intervenciones: its, documentos: dOut.filter(d=>!d.owner_id), extras, documentos_extra:dOut.filter(d=>d.owner_id), lineas_originales: lineas?.v || [] };
   await add('data.json', new TextEncoder().encode(JSON.stringify(data)).buffer);
   const manifest = { app: 'Mi Taller', schema_version: SCHEMA, app_version: APP_VERSION, incompleta: fallos.length > 0, documentos_omitidos: fallos.length,
-    recuentos: { intervenciones: its.length, documentos: dOut.length }, total: round2(its.reduce((s, x) => s + (x.importe || 0), 0)), archivos: hashes };
+    recuentos: { intervenciones: its.length, documentos: data.documentos.length, extras:extras.length, documentos_extra:data.documentos_extra.length }, total: round2(its.reduce((s, x) => s + (x.importe || 0), 0)), archivos: hashes };
   zip.file('manifest.json', JSON.stringify(manifest, null, 1));
   return { blob: await zip.generateAsync({ type: 'blob', compression: 'STORE' }), manifest, fallos };
 }
 async function doBackup() {
   toast('Preparando copia…', 60000);
+  const cambiosAlInicio=await getMeta('cambios',0);
   let res;
   try { res = await buildBackup(false); }
   catch (e) {
@@ -674,7 +682,7 @@ async function doBackup() {
       catch (e) { if (e.name === 'AbortError') { toast('Copia cancelada'); return; } }
     }
     if (!hecho) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); }
-    if (!fallos.length) { await setMeta('ultima_copia', new Date().toISOString()); await setMeta('cambios', 0); }
+    if (!fallos.length) { await setMeta('ultima_copia', new Date().toISOString()); if(await getMeta('cambios',0)===cambiosAlInicio)await setMeta('cambios', 0); }
     toast(fallos.length ? `Copia INCOMPLETA guardada: faltan ${fallos.length} documento(s). La copia sigue pendiente.` : `Copia verificada: ${manifest.recuentos.intervenciones} intervenciones · ${manifest.recuentos.documentos} documentos`, 5000);
     go(S.tab);
   } catch (e) { toast('No se pudo hacer la copia: ' + e.message, 5000); }
@@ -696,7 +704,21 @@ async function readZip(fileOrBlob) {
     if (manifest.recuentos.intervenciones !== data.intervenciones?.length) errores.push('El número de intervenciones no coincide con el manifiesto');
     if (manifest.recuentos.documentos !== data.documentos?.length) errores.push('El número de documentos no coincide con el manifiesto');
   }
-  const ids = new Set(data.intervenciones?.map(i => i.id));
+  if(!Array.isArray(data.intervenciones)||!Array.isArray(data.documentos)||!Array.isArray(data.vehiculos))return {zip,manifest,data,errores:[...errores,'Estructura de copia inválida']};
+  const ids = new Set(data.intervenciones.map(i => i.id));
+  if ((data.schema_version||1)>=2) {
+    const vehicleIds=new Set(data.vehiculos.map(v=>v.id));
+    if(ids.size!==data.intervenciones.length||vehicleIds.size!==data.vehiculos.length||data.intervenciones.some(i=>!vehicleIds.has(i.vehiculo_id)))errores.push('Intervenciones o vehículos inconsistentes');
+    const docIds=new Set();
+    for(const d of data.documentos){
+      if(docIds.has(d.id)||!manifest.archivos?.[d.archivo])errores.push('Documento duplicado o sin huella de manifiesto');
+      docIds.add(d.id);
+      if(d.huella&&zip.file(d.archivo)&&await sha256(await zip.file(d.archivo).async('arraybuffer'))!==d.huella)errores.push('Huella de factura incorrecta');
+      if(d.miniatura&&(!zip.file(d.miniatura)||!manifest.archivos?.[d.miniatura]))errores.push('Falta miniatura de factura');
+    }
+    for(const v of data.vehiculos)if(v.foto&&(!zip.file(v.foto)||!manifest.archivos?.[v.foto]))errores.push('Falta foto del vehículo');
+  }
+  await verifyExtrasZip(data,manifest,zip,errores);
   (data.documentos || []).forEach(d => { if (!ids.has(d.intervencion_id)) errores.push('Documento sin intervención: ' + d.id); if (!zip.file(d.archivo)) errores.push('Falta ' + d.archivo); });
   return { zip, manifest, data, errores };
 }
@@ -708,11 +730,12 @@ async function importZip(file) {
   const { data, zip } = r;
   const total = round2(data.intervenciones.reduce((s, x) => s + (x.importe || 0), 0));
   const existentes = new Set((await all('intervenciones')).map(i => i.id));
-  const huellas = new Set((await all('documentos')).map(d => d.huella));
+  
   const nuevasI = data.intervenciones.filter(i => !existentes.has(i.id)).length;
-  const hayDatos = S.items.length > 0;
+  const hayDatos = S.items.length > 0 || !!S.vehiculo || (S.extras||[]).length > 0;
+  const legacy = hayDatos && S.extras?.length && (data.schema_version||1)<2 ? '<br><br>Esta copia anterior no contiene los nuevos datos de seguro, kilometraje, ficha y componentes. Sustituir los eliminará; Añadir los conserva.' : '';
   const aviso = data.incompleta ? `<br><br>⚠️ <b>Esta copia está marcada como INCOMPLETA</b>: le faltan ${data.documentos_omitidos?.length || '?'} documento(s).` : '';
-  const txt = `Verificación correcta.<br><b>${data.intervenciones.length}</b> intervenciones · <b>${data.documentos.length}</b> documentos · ${eur(total)}` + aviso +
+  const txt = `Verificación correcta.<br><b>${data.intervenciones.length}</b> intervenciones · <b>${data.documentos.length}</b> documentos · ${eur(total)}` + aviso + legacy + `<br>Otros registros: ${data.extras?.length||0} · documentos: ${data.documentos_extra?.length||0}` +
     (hayDatos ? `<br><br>Ahora tienes ${S.items.length} intervenciones. <b>Sustituir</b> reemplaza todo por el contenido del archivo. <b>Añadir</b> solo incorpora lo que falta (${nuevasI} nuevas), sin duplicar.` : '');
   const ans = hayDatos ? await confirmBox('Restaurar copia', txt, 'Sustituir datos actuales', true, `Añadir sin duplicar (${nuevasI})`) : await confirmBox('Importar historial', txt, 'Importar');
   if (!ans) return;
@@ -722,24 +745,32 @@ async function importZip(file) {
     const vehs = [];
     for (const v of data.vehiculos || []) { const o = { ...v }; if (v.foto && zip.file(v.foto)) o.foto_data = await zip.file(v.foto).async('arraybuffer'); delete o.foto; vehs.push(o); }
     const docs = []; let saltados = 0;
-    for (const d of data.documentos) {
+    for (const d of [...data.documentos,...(data.documentos_extra||[])]) {
       const o = { ...d }; const isPdf = d.tipo === 'pdf';
       o.data = await zip.file(d.archivo).async('arraybuffer'); o.mime = o.mime || (isPdf ? 'application/pdf' : 'image/jpeg');
       o.mini_data = d.miniatura && zip.file(d.miniatura) ? await zip.file(d.miniatura).async('arraybuffer') : null;
       o.huella = d.huella || await sha256(o.data);
       delete o.archivo; delete o.miniatura; delete o.blob; delete o.mini_blob; docs.push(o);
     }
-    const curV = replace ? [] : await all('vehiculos'); const cambiosPrev = await getMeta('cambios', 0);
-    const stores = ['vehiculos', 'intervenciones', 'documentos', 'meta'];
+    const curV = replace ? [] : await all('vehiculos');
+    const curE=replace?[]:await all('extras'), curED=replace?[]:await all('extra_docs');
+    const curD=replace?[]:await all('documentos');
+    const cambiosPrev = await getMeta('cambios', 0);
+    const stores = ['vehiculos', 'intervenciones', 'documentos', 'meta', ...EXTRAS];
     const tx = db.transaction(stores, 'readwrite'); const st = n => tx.objectStore(n);
-    if (replace) { st('vehiculos').clear(); st('intervenciones').clear(); st('documentos').clear(); }
+    if (replace) { st('vehiculos').clear(); st('intervenciones').clear(); st('documentos').clear(); EXTRAS.forEach(n=>st(n).clear()); st('meta').delete('lineas_originales'); }
     vehs.forEach(v => { if (replace || !curV.some(c => c.id === v.id)) st('vehiculos').put(v); });
     let addI = 0, addD = 0;
     data.intervenciones.forEach(i => { if (replace || !existentes.has(i.id)) { st('intervenciones').put(i); addI++; } });
-    const vistos = replace ? new Set() : new Set(huellas);
-    docs.forEach(d => { if (vistos.has(d.huella)) { saltados++; return; } vistos.add(d.huella); st('documentos').put(d); addD++; });
+    const visto = new Set(curD.map(d=>d.id)), vistoExtra=new Set(curED.map(d=>d.id));
+    const ownerHashes=new Set(curD.map(d=>d.intervencion_id+'|'+d.huella).concat(curED.map(d=>d.owner_id+'|'+d.huella)));
+    const curEIds=new Set(curE.map(x=>x.id)); const activeVehicles=new Set(curE.filter(x=>x.kind==='poliza'&&x.activa).map(x=>x.vehiculo_id));
+    let addE=0;
+    for(const e of data.extras||[]) {if(curEIds.has(e.id))continue;const o={...e};if(o.kind==='poliza'&&o.activa){if(activeVehicles.has(o.vehiculo_id))o.activa=false;else activeVehicles.add(o.vehiculo_id);}st('extras').add(o);curEIds.add(o.id);addE++;}
+    docs.forEach(d => { const extra=!!d.owner_id, ids=extra?vistoExtra:visto, h=(extra?d.owner_id:d.intervencion_id)+'|'+d.huella; if (ids.has(d.id)||ownerHashes.has(h)&&!replace) { saltados++; return; } ids.add(d.id);ownerHashes.add(h);st(extra?'extra_docs':'documentos').add(d);addD++; });
+    if (replace && data.tipo==='copia' && !data.incompleta) st('meta').put({k:'ultima_copia',v:data.generado||new Date().toISOString()});
     if (data.lineas_originales?.length) st('meta').put({ k: 'lineas_originales', v: data.lineas_originales });
-    st('meta').put({ k: 'cambios', v: replace && data.tipo === 'copia' && !data.incompleta ? 0 : (cambiosPrev + addI + addD) });
+    st('meta').put({ k: 'cambios', v: replace && data.tipo === 'copia' && !data.incompleta ? 0 : (cambiosPrev + addI + addD + addE + (replace ? 1:0)) });
     await txDone(tx);
     if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
     await load(); $('#toast').classList.add('hidden'); go('inicio');
@@ -762,4 +793,4 @@ async function importZip(file) {
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (habiaControl && !reloaded) { reloaded = true; location.reload(); } });
   }
 })();
-window.__mt = { S, kpis, costePorKm, all, buildBackup, readZip, checkDoc, APP_VERSION }; // para pruebas
+window.__mt = { S, kpis, costePorKm, all, buildBackup, readZip, checkDoc, APP_VERSION, allKm, componentUsage, policyStatus, validKm, verifyExtrasZip }; // para pruebas
