@@ -46,7 +46,7 @@ async function saveExtra(record, done, docs=null, additional=[], vehicleUpdate=n
   const now=new Date().toISOString();
   const r={...record, id:record.id||uuid(), vehiculo_id:S.vehiculo.id, creado:record.creado||now, modificado:now};
   try {
-    const tx=db.transaction(vehicleUpdate?[...EXTRAS,'vehiculos']:EXTRAS,'readwrite'), fin=txDone(tx);
+    const tx=db.transaction(vehicleUpdate?[...EXTRAS,'vehiculos','meta']:[...EXTRAS,'meta'],'readwrite'), fin=txDone(tx); syncedMeta(tx);
     if(vehicleUpdate) tx.objectStore('vehiculos').put(vehicleUpdate);
     tx.objectStore('extras').put(r);
     additional.forEach(a=>tx.objectStore('extras').put(a));
@@ -60,7 +60,7 @@ async function saveExtra(record, done, docs=null, additional=[], vehicleUpdate=n
 async function deleteExtra(r, done) {
   if (!await confirmBox('¿Eliminar registro?', 'Se eliminará este registro y sus documentos adjuntos, si los tiene.', 'Eliminar', true)) return;
   const docs=(await all('extra_docs')).filter(d=>d.owner_id===r.id);
-  const tx=db.transaction(EXTRAS,'readwrite'), fin=txDone(tx);
+  const tx=db.transaction([...EXTRAS,'meta'],'readwrite'), fin=txDone(tx); syncedMeta(tx);
   tx.objectStore('extras').delete(r.id); docs.forEach(d=>tx.objectStore('extra_docs').delete(d.id));
   await fin; await markChanged(); await load(); go(S.tab); done();
 }
