@@ -9,10 +9,14 @@
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--text);font:16px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
-body{overscroll-behavior-y:none}
+/* La página no se desplaza: las dos zonas de la aplicación tienen su propio espacio.
+   Así iOS no puede arrastrar la barra de navegación al hacer scroll del historial. */
+html,body{width:100%;height:100%;overflow:hidden;overscroll-behavior:none}
+body{position:fixed;inset:0}
+#app-shell{position:absolute;inset:0;display:flex;flex-direction:column;height:100%;height:100dvh;min-height:0;overflow:hidden;padding-top:var(--safe-t)}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
 .num{font-variant-numeric:tabular-nums}
-#view{padding:calc(var(--safe-t) + 12px) 16px calc(var(--safe-b) + 110px);max-width:640px;margin:0 auto}
+#view{flex:1 1 0;min-height:0;width:100%;max-width:640px;margin:0 auto;padding:12px 16px 34px;overflow-x:hidden;overflow-y:auto;overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch}
 h1{font-size:32px;font-weight:700;letter-spacing:-.02em;margin:8px 0 14px}
 h2{font-size:20px;font-weight:700;margin:24px 0 10px;letter-spacing:-.01em}
 .sub{color:var(--sub);font-size:14px}
@@ -20,9 +24,8 @@ h2{font-size:20px;font-weight:700;margin:24px 0 10px;letter-spacing:-.01em}
 .pad{padding:16px}
 
 /* Tab bar */
-#tabbar{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:repeat(5,1fr);align-items:end;
-  padding:6px 8px calc(var(--safe-b) + 6px);background:color-mix(in srgb,var(--bg) 82%,transparent);
-  backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px);border-top:1px solid var(--line);z-index:20}
+#tabbar{position:relative;flex:0 0 auto;display:grid;grid-template-columns:repeat(5,1fr);align-items:end;
+  padding:6px 8px calc(var(--safe-b) + 6px);background:var(--bg);border-top:1px solid var(--line);z-index:20}
 .tab{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:10.5px;color:var(--sub);min-height:48px;justify-content:center}
 .tab svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .tab.on{color:var(--text)}

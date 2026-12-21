@@ -1,7 +1,7 @@
 /* Mi Taller — PWA personal de mantenimiento de vehículos.
    Datos locales (IndexedDB) y sincronización opcional privada (Firebase). */
 'use strict';
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '1.2.3';
 const APP_LABEL = 'V1.2';
 const SCHEMA = 2;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
@@ -106,7 +106,7 @@ function go(tab) {
   S.tab = tab; freeURLs();
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   ({ inicio: vInicio, historial: vHistorial, anadir: vAnadir, estadisticas: vEstadisticas, ajustes: vCopia })[tab]();
-  window.scrollTo(0, 0);
+  $('#view').scrollTop = 0;
 }
 document.getElementById('tabbar').addEventListener('click', e => { const b = e.target.closest('.tab'); if (b) go(b.dataset.tab); });
 
