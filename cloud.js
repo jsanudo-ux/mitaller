@@ -60,14 +60,36 @@ async function cloudSignIn(email,password){
   try { await cloudHead(); } catch(e) { C.session=null; if(e.code==='403')throw syncFail('Este usuario no está autorizado.','account'); e.stage='firestore';throw e; }
   try{await setMeta('cloud_session',C.session);}catch(e){C.session=null;e.stage='storage';throw e;}
 }
+// Secure Token puede devolver el número de proyecto (por ejemplo, "1234567890")
+// en project_id, mientras que Firestore y los claims del JWT usan su ID textual.
+// Comprobamos la identidad y el proyecto en los claims antes de conservar el token.
+// La firma y la autorización del token las valida Firebase al acceder a Firestore.
+function refreshMatchesSession(r,session){
+  if(!session?.uid||r?.user_id!==session.uid||typeof r.id_token!=='string'||typeof r.refresh_token!=='string'||!r.refresh_token)return false;
+  const project=String(r.project_id||'');
+  if(project!==CLOUD_PROJECT&&!/^\d+$/.test(project))return false;
+  try{
+    const segments=r.id_token.split('.');
+    if(segments.length!==3||segments.some(x=>!x))return false;
+    const payload=segments[1].replace(/-/g,'+').replace(/_/g,'/');
+    const bytes=Uint8Array.from(atob(payload.padEnd(Math.ceil(payload.length/4)*4,'=')),c=>c.charCodeAt(0));
+    const claims=JSON.parse(new TextDecoder().decode(bytes));
+    return claims.aud===CLOUD_PROJECT&&claims.iss==='https://securetoken.google.com/'+CLOUD_PROJECT&&claims.sub===session.uid&&(!claims.user_id||claims.user_id===session.uid);
+  }catch{return false;}
+}
 async function cloudToken(){
   if(!C.session||!C.session.uid)throw syncFail('Inicia sesión.','auth');
   if(C.session.token&&C.session.expires>Date.now()+120000)return C.session.token;
-  const r=await cloudRequest('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(CLOUD_KEY),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:C.session.refresh})});
-  if(r.user_id!==C.session.uid||r.project_id!==CLOUD_PROJECT||!r.id_token||!r.refresh_token)throw syncFail('Sesión no válida.','auth');
-  C.session={...C.session,token:r.id_token,refresh:r.refresh_token,expires:Date.now()+Number(r.expires_in||3600)*1000};
-  await setMeta('cloud_session',C.session);
-  return C.session.token;
+  const session=C.session;
+  if(!session.refresh)throw syncFail('Sesión no válida.','auth');
+  const r=await cloudRequest('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(CLOUD_KEY),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:session.refresh})});
+  if(C.session!==session||!refreshMatchesSession(r,session))throw syncFail('Sesión no válida.','auth');
+  const expires=Number(r.expires_in||3600);
+  if(!Number.isFinite(expires)||expires<=0)throw syncFail('Firebase no ha devuelto una duración de sesión válida.');
+  const renewed={...session,token:r.id_token,refresh:r.refresh_token,expires:Date.now()+expires*1000};
+  await setMeta('cloud_session',renewed);
+  C.session=renewed;
+  return renewed.token;
 }
 async function firestore(path='',options={}){
   const token=await cloudToken();
