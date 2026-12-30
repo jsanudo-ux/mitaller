@@ -212,3 +212,23 @@ button:disabled{opacity:.55;cursor:default}
 .cloud-password input{flex:1;min-width:0;width:0}
 .cloud-show-pass{flex:0 0 auto;min-height:44px;padding:0 12px;color:var(--accent);font-size:14px;font-weight:600}
 #cloud-login-error:not(:empty){margin-top:12px;line-height:1.45}
+
+/* V1.2.5 — trabajos opcionales, misma factura y mismas zonas de scroll. */
+.works-list .work-row{display:flex;align-items:center;text-align:left;width:100%;gap:10px;padding:12px 14px;min-height:56px;border-bottom:1px solid var(--line)}
+.work-symbol{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:8px;background:var(--field);color:var(--accent);font-weight:700}
+.work-info{flex:1;min-width:0;overflow-wrap:anywhere}
+.work-info b,.work-info small{display:block}
+.work-info b{font-size:15px;font-weight:600}
+.work-info small{font-size:13px;color:var(--sub);margin-top:3px}
+.work-price{font-size:14px;font-weight:600;white-space:nowrap;flex:none}
+.work-add{color:var(--accent);width:100%;min-height:48px;font-weight:600;font-size:16px;text-align:center;padding:10px 12px}
+.work-form-section{margin-top:20px;scroll-margin-top:8px}
+.work-form-section h2{margin:0 0 8px;font-size:18px}
+.work-editor{background:var(--card);border-radius:14px;margin-bottom:8px;overflow:hidden;scroll-margin-top:8px}
+.work-editor summary{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px;padding:12px 14px;font-weight:600;list-style:none;cursor:pointer}
+.work-editor summary::-webkit-details-marker{display:none}
+.work-summary{min-width:0;overflow-wrap:anywhere}
+.work-fields{padding:0 12px 10px;border-top:1px solid var(--line)}
+.work-remove{min-height:44px;color:var(--accent);font-size:14px;font-weight:600;width:100%;margin-top:6px}
+.work-warning{color:var(--accent)!important}
+.search input{min-width:0}

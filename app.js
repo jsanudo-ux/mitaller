@@ -1,10 +1,12 @@
 /* Mi Taller — PWA personal de mantenimiento de vehículos.
    Datos locales (IndexedDB) y sincronización opcional privada (Firebase). */
 'use strict';
-const APP_VERSION = '1.2.4';
+const APP_VERSION = '1.2.5';
 const APP_LABEL = 'V1.2';
 const SCHEMA = 2;
 const CATEGORIAS = ['Mantenimiento','Reparación','Neumáticos','Electricidad','Carrocería','ITV','Seguro','Impuestos','Accesorios','Otros'];
+
+const WORK_CATEGORIES = [...CATEGORIAS, 'Suspensión', 'Frenos', 'Motor', 'Transmisión'];
 
 /* ---------- Utilidades ---------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -101,6 +103,73 @@ const tallerKey = t => (t || '').trim().toLowerCase();
 const NO_TALLER = '__sin_taller__';
 const workshopFilter = t => tallerKey(t) || NO_TALLER;
 
+/* ---------- Trabajos dentro de una intervención ---------- */
+// Campo opcional; las intervenciones antiguas se leen sin migración.
+const workItems = x => Array.isArray(x.trabajos) ? x.trabajos : [];
+const cents = n => Math.round(n * 100);
+const searchKey = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function matchesHistory(x, query) {
+  const q = searchKey(query).trim();
+  return !q || [x.descripcion, x.taller, x.categoria, ...workItems(x).flatMap(w => [w.descripcion, w.categoria])].some(v => searchKey(v).includes(q));
+}
+function validateWorks(trabajos, total) {
+  if (!Array.isArray(trabajos)) return 'Desglose de trabajos no válido';
+  const ids = new Set();
+  let sum = 0;
+  for (const w of trabajos) {
+    if (!w || typeof w.id !== 'string' || !w.id || ids.has(w.id) || typeof w.descripcion !== 'string' || !w.descripcion.trim()
+      || (w.categoria != null && typeof w.categoria !== 'string')) return 'Trabajo sin descripción o no válido';
+    ids.add(w.id);
+    if (w.importe != null) {
+      if (typeof w.importe !== 'number' || !Number.isFinite(w.importe) || w.importe < 0 || !Number.isSafeInteger(cents(w.importe))
+        || round2(w.importe) !== w.importe) return 'Indica un importe válido en cada trabajo (IVA incluido)';
+      sum += cents(w.importe);
+    }
+  }
+  if (trabajos.length && (!Number.isFinite(total) || sum > cents(total))) return 'La suma de los trabajos supera el importe total de la intervención';
+  return '';
+}
+// El total de una factura nunca se suma a sus trabajos. Solo se reparte el importe conocido.
+function categorySpending(items) {
+  const sums = new Map();
+  const add = (label, amount) => sums.set(label, (sums.get(label) || 0) + amount);
+  for (const x of items) {
+    const total = cents(x.importe || 0), ws = workItems(x);
+    if (!ws.length) { add(x.categoria || 'Sin categoría', total); continue; }
+    let allocated = 0;
+    for (const w of ws) if (w.importe != null) {
+      const n = cents(w.importe);
+      add(w.categoria || 'Sin categoría', n);
+      allocated += n;
+    }
+    if (total !== allocated) add('Sin desglosar', total - allocated);
+  }
+  return [...sums].filter(([,n]) => n !== 0).sort((a,b) => b[1] - a[1]).map(([label,n]) => ({label, amount:n/100}));
+}
+function detailWorksHTML(x) {
+  const ws = workItems(x);
+  return `<h2>Trabajos realizados${ws.length ? ` <span class="sub">(${ws.length})</span>` : ''}</h2>
+    <div class="card works-list">
+    ${ws.map((w,i) => `<button type="button" class="work-row" data-work="${i}"><span class="work-symbol" aria-hidden="true">✓</span><span class="work-info"><b>${esc(w.descripcion)}</b>${w.categoria ? `<small>${esc(w.categoria)}</small>` : ''}</span>${w.importe != null ? `<span class="work-price num">${eur(w.importe)}</span>` : ''}<span class="sub" aria-hidden="true">›</span></button>`).join('')}
+    <button type="button" class="work-add" id="d-add-work">＋ Añadir trabajo</button></div>`;
+}
+function workEditorHTML(w, expanded = false) {
+  const cat = w.categoria || '';
+  const cats = cat && !WORK_CATEGORIES.includes(cat) ? [...WORK_CATEGORIES,cat] : WORK_CATEGORIES;
+  return `<details class="work-editor" data-work-id="${esc(w.id)}" ${expanded ? 'open' : ''}>
+    <summary><span class="work-summary">${esc(w.descripcion || 'Nuevo trabajo')}</span><span class="sub" aria-hidden="true">⌄</span></summary>
+    <div class="work-fields"><label>Descripción del trabajo</label><input data-work-desc placeholder="Ej. Cambio de aceite" value="${esc(w.descripcion || '')}">
+    <label>Categoría</label><select data-work-cat><option value="">Sin categoría</option>${cats.map(c => `<option value="${esc(c)}" ${cat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+    <label>Importe (IVA incluido, opcional)</label><input data-work-amount inputmode="decimal" placeholder="Sin importe" value="${w.importe != null ? String(w.importe.toFixed(2)).replace('.', ',') : ''}">
+    <button type="button" class="work-remove" aria-label="Quitar este trabajo">Eliminar trabajo</button></div></details>`;
+}
+function readWorkEditors(el) {
+  return [...el.querySelectorAll('.work-editor')].map(e => ({
+    id:e.dataset.workId, descripcion:e.querySelector('[data-work-desc]').value.trim(), categoria:e.querySelector('[data-work-cat]').value || null,
+    importe:parseNum(e.querySelector('[data-work-amount]').value)
+  })).filter(w => w.descripcion || w.categoria || w.importe != null).map(w => ({...w,importe:w.importe == null || !Number.isFinite(w.importe) || w.importe < 0 ? w.importe : round2(w.importe)}));
+}
+
 /* ---------- Navegación ---------- */
 function go(tab) {
   S.tab = tab; freeURLs();
@@ -174,15 +243,15 @@ function vHistorial() {
   const tl = Object.entries(talleres).sort((a, b) => a[1].localeCompare(b[1], 'es'));
   v.innerHTML = `<h1>Historial</h1>
     <div class="search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" style="opacity:.5"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
-      <input id="q" type="search" placeholder="Buscar descripción o taller" value="${esc(S.q)}" autocomplete="off"></div>
+      <input id="q" type="search" placeholder="Buscar trabajo, descripción o taller" value="${esc(S.q)}" autocomplete="off"></div>
     <div class="chips"><button class="chip ${!S.filtroAnio ? 'on' : ''}" data-y="">Todos</button>
       ${anios.map(y => `<button class="chip ${S.filtroAnio === y ? 'on' : ''}" data-y="${y}">${y}</button>`).join('')}
       <select class="chip ${S.filtroTaller ? 'on' : ''}" id="ft"><option value="">Taller ▾</option>${tl.map(([k, n]) => `<option value="${esc(k)}" ${S.filtroTaller === k ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></div>
     <div id="res"></div>`;
   const draw = () => {
-    const q = S.q.trim().toLowerCase();
+    const q = S.q;
     const f = S.items.filter(x => (!S.filtroAnio || x.fecha.startsWith(S.filtroAnio)) && (!S.filtroTaller || workshopFilter(x.taller) === S.filtroTaller) &&
-      (!q || (x.descripcion || '').toLowerCase().includes(q) || (x.taller || '').toLowerCase().includes(q)));
+      matchesHistory(x, q));
     const by = {}; f.forEach(x => (by[x.fecha.slice(0, 4)] ??= []).push(x));
     $('#res').innerHTML = Object.keys(by).sort().reverse().map(y => `<div class="yearhead"><div>${y}</div><span class="num">${eur(by[y].reduce((s, x) => s + x.importe, 0))}</span></div>
       <div class="card"><ul class="list">${by[y].map(rowHTML).join('')}</ul></div>`).join('') || '<div class="empty">No hay resultados</div>';
@@ -270,6 +339,7 @@ async function openDetail(id) {
     <div class="amount-big num">${eur(x.importe)}</div>
     <div style="font-size:19px;font-weight:600;margin:6px 0 16px">${esc(x.descripcion || '(sin descripción)')}</div>
     <div class="card pad"><dl class="kv"><dt>Kilometraje</dt><dd class="num">${kmf(x.km)}</dd><dt>Taller</dt><dd>${esc(x.taller || '—')}</dd><dt>Categoría</dt><dd>${esc(x.categoria || '—')}</dd></dl></div>
+    ${detailWorksHTML(x)}
     <h2>Documentos ${docs.length ? `<span class="sub">(${docs.length})</span>` : ''}</h2>
     <div class="thumbs">${docs.map(thumb).join('')}<button type="button" class="addpage attach-tile" id="d-add" aria-label="Añadir documento"><span aria-hidden="true">+</span><small>Añadir</small></button></div>
     ${x.observaciones ? `<h2>Observaciones</h2><div class="card pad" style="white-space:pre-wrap">${esc(x.observaciones).replace(/ \| /g, '\n')}</div>` : ''}
@@ -278,6 +348,8 @@ async function openDetail(id) {
   sh.classList.remove('hidden'); sh.scrollTop = 0;
   $('#d-back').onclick = closeSheet;
   $('#d-edit').onclick = () => openForm(x, docs);
+  $('#d-add-work').onclick = () => openForm(x, docs, [], 'new');
+  sh.querySelectorAll('[data-work]').forEach(b => b.onclick = () => openForm(x, docs, [], +b.dataset.work));
   const add = $('#d-add');
   add.onclick = () => chooseAttachment(files => addDetailFiles(id, files, sh, add));
   sh.querySelectorAll('.th[data-i]').forEach(b => b.onclick = () => openViewer(docs, +b.dataset.i));
@@ -287,7 +359,7 @@ async function openDetail(id) {
     try { const b = await pdfThumb(await readDocBytes(d)); ph.outerHTML = `<img src="${objURL(b)}" alt="">`; } catch { ph.textContent = 'PDF'; }
   });
   $('#d-del').onclick = async () => {
-    if (!await confirmBox('¿Eliminar esta intervención?', `${esc(fdate(x.fecha))} · ${esc(x.descripcion || '')} · ${eur(x.importe)}<br>También se eliminarán ${docs.length} documento(s). Esta acción no se puede deshacer.`, 'Eliminar', true)) return;
+    if (!await confirmBox('¿Eliminar esta intervención?', `${esc(fdate(x.fecha))} · ${esc(x.descripcion || '')} · ${eur(x.importe)}<br>También se eliminarán ${docs.length} documento(s) y ${workItems(x).length} trabajo(s). Esta acción no se puede deshacer.`, 'Eliminar', true)) return;
     const tx = db.transaction(['intervenciones', 'documentos','meta'], 'readwrite'); syncedMeta(tx);
     tx.objectStore('intervenciones').delete(id); docs.forEach(d => tx.objectStore('documentos').delete(d.id));
     await txDone(tx); await markChanged(); await load(); closeSheet(); go(S.tab); toast('Intervención eliminada');
@@ -504,7 +576,7 @@ async function addDetailFiles(id, files, sh, add) {
 }
 
 /* ---------- Formulario (alta / edición) ---------- */
-async function openForm(x = null, existingDocs = [], newFiles = []) {
+async function openForm(x = null, existingDocs = [], newFiles = [], focusWork = null) {
   const edit = !!x; x = x || { fecha: todayISO() };
   const k = kpis();
   const talleres = [...new Set(S.items.map(i => (i.taller || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
@@ -519,6 +591,12 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
       <label>Taller</label><input name="taller" list="dl-t" placeholder="Opcional" value="${esc(x.taller || '')}"><datalist id="dl-t">${talleres.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
       <label>Descripción</label><textarea name="descripcion" placeholder="Trabajo realizado">${esc(x.descripcion || '')}</textarea>
       <label>Importe total (IVA incluido) *</label><input name="importe" inputmode="decimal" placeholder="0,00 €" value="${x.importe != null ? String(x.importe.toFixed(2)).replace('.', ',') : ''}">
+      <section class="work-form-section" id="f-work-section">
+        <h2>Trabajos realizados <span class="sub" id="f-work-count"></span></h2>
+        <div id="f-works">${workItems(x).map((w,i) => workEditorHTML(w,focusWork === i)).join('')}</div>
+        <button type="button" class="work-add card" id="f-add-work">＋ Añadir trabajo</button>
+        <div class="hint" id="f-work-balance"></div>
+      </section>
       <label>Documentos</label><div class="thumbs" id="f-docs"></div>
       <div class="two mt"><button type="button" class="btn ghost small" id="f-cam" style="width:100%">📷 Fotografiar</button><button type="button" class="btn ghost small" id="f-file" style="width:100%">📄 Archivo</button></div>
       <details class="more" ${x.categoria || x.observaciones ? 'open' : ''}><summary>Categoría y observaciones</summary>
@@ -528,6 +606,41 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
       <div class="savebar"><button class="btn primary" type="submit" id="f-save">Guardar</button></div>
     </form>`;
   sh.classList.remove('hidden'); sh.scrollTop = 0;
+  const workBox = $('#f-works');
+  const updateWorkInfo = () => {
+    const n = workBox.querySelectorAll('.work-editor').length;
+    $('#f-work-count').textContent = n ? '('+n+')' : '';
+    const total = parseNum($('#frm [name="importe"]').value);
+    const ws = readWorkEditors(workBox);
+    const valid = ws.every(w => w.importe == null || Number.isFinite(w.importe) && w.importe >= 0);
+    const assigned = ws.reduce((sum,w) => sum + (Number.isFinite(w.importe) ? cents(w.importe) : 0),0);
+    const el = $('#f-work-balance');
+    el.classList.toggle('work-warning', valid && Number.isFinite(total) && assigned > cents(total));
+    el.textContent = !n ? '' : !valid ? 'Revisa los importes de los trabajos.' : Number.isFinite(total)
+      ? assigned > cents(total) ? 'Los trabajos superan el importe total.' : 'Desglosado: '+eur(assigned/100)+' · Sin desglosar: '+eur((cents(total)-assigned)/100)
+      : 'Los importes de trabajo son opcionales y forman parte del total.';
+  };
+  const bindWork = el => {
+    const desc = el.querySelector('[data-work-desc]');
+    desc.addEventListener('input', () => { el.querySelector('.work-summary').textContent = desc.value.trim() || 'Nuevo trabajo'; });
+    el.addEventListener('input',updateWorkInfo);
+    el.addEventListener('change',updateWorkInfo);
+    el.querySelector('.work-remove').onclick = () => { if (!busy) { el.remove(); updateWorkInfo(); } };
+  };
+  const addWork = () => {
+    if (busy) return;
+    workBox.insertAdjacentHTML('beforeend', workEditorHTML({id:uuid()}, true));
+    const el = workBox.lastElementChild;
+    bindWork(el); updateWorkInfo();
+    requestAnimationFrame(() => el.scrollIntoView({block:'nearest'}));
+    return el;
+  };
+  workBox.querySelectorAll('.work-editor').forEach(bindWork);
+  $('#f-add-work').onclick = addWork;
+  $('#frm [name="importe"]').addEventListener('input',updateWorkInfo);
+  updateWorkInfo();
+  if (focusWork === 'new') addWork();
+  else if (Number.isInteger(focusWork)) requestAnimationFrame(() => workBox.querySelectorAll('.work-editor')[focusWork]?.scrollIntoView({block:'start'}));
   const drawDocs = () => {
     const box = $('#f-docs'); const list = [...keep.map(d => ({ d, src: 'k' })), ...pending.map(d => ({ d, src: 'p' }))];
     box.innerHTML = list.map((o, i) => { const m = docMini(o.d); return `<div class="th">${m ? `<img src="${objURL(m)}" alt="">` : '<span>PDF</span>'}<span class="pg">${i + 1}</span><button type="button" class="x" data-i="${i}">×</button></div>`; }).join('') +
@@ -554,7 +667,7 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
     drawDocs();
   };
   drawDocs();
-  $('#f-cancel').onclick = closeSheet;
+  $('#f-cancel').onclick = () => { if (edit && focusWork !== null) openDetail(x.id); else closeSheet(); };
   $('#f-cam').onclick = () => pickFiles('camera', addFiles);
   $('#f-file').onclick = () => pickFiles('files', addFiles);
   $('#frm').onsubmit = async e => {
@@ -563,12 +676,16 @@ async function openForm(x = null, existingDocs = [], newFiles = []) {
     if (!fecha) return toast('La fecha es obligatoria');
     if (Number.isNaN(km) || (km != null && km < 0)) return toast('Kilometraje no válido');
     if (importe == null || Number.isNaN(importe) || importe < 0) return toast('Indica un importe válido');
+    const trabajos = readWorkEditors(workBox);
+    const workError = validateWorks(trabajos, round2(importe));
+    if (workError) { $('#f-work-section').scrollIntoView({block:'start'}); return toast(workError, 4000); }
     $('#f-save').disabled = true;
     const newCar=!S.vehiculo; if(newCar)S.vehiculo={id:uuid(),nombre:'Mi coche'};
     const now = new Date().toISOString();
     const rec = Object.assign({}, x, { id: x.id || uuid(), vehiculo_id: x.vehiculo_id || S.vehiculo.id, fecha, km: km == null ? null : Math.round(km),
       taller: (fd.get('taller') || '').trim() || null, descripcion: (fd.get('descripcion') || '').trim(), importe: round2(importe),
       categoria: fd.get('categoria') || null, observaciones: (fd.get('observaciones') || '').trim() || null, creado: x.creado || now, modificado: now });
+    if (trabajos.length || Object.prototype.hasOwnProperty.call(x,'trabajos')) rec.trabajos = trabajos;
     const tx = db.transaction(['vehiculos','intervenciones', 'documentos','meta'], 'readwrite'); syncedMeta(tx);
     if(newCar)tx.objectStore('vehiculos').add(S.vehiculo);
     tx.objectStore('intervenciones').put(rec);
@@ -594,6 +711,7 @@ function vEstadisticas() {
   const tall = Object.create(null); S.items.forEach(x => { const key = workshopFilter(x.taller); tall[key] ??= { key, n: (x.taller || '').trim() || 'Sin taller', v: 0, c: 0 }; tall[key].v += x.importe; tall[key].c++; });
   const tl = Object.values(tall).sort((a, b) => b.v - a.v); const tmax = tl[0]?.v || 1;
   const cpk = costePorKm();
+  const cats = categorySpending(S.items), cmax = Math.max(1,...cats.map(c => Math.abs(c.amount)));
   v.innerHTML = `<h1>Estadísticas</h1>
     <div class="grid2"><div class="card pad stat"><div class="l">Gasto histórico</div><div class="v num">${eur(k.total)}</div><div class="sub">${S.items.length} intervenciones</div></div>
     <div class="card pad stat"><div class="l">Coste por km</div><div class="v num">${cpk ? cpk.valor.toFixed(3).replace('.', ',') + ' €' : '—'}</div><div class="sub">${cpk ? 'por kilómetro' : 'Datos insuficientes'}</div></div></div>
@@ -601,6 +719,7 @@ function vEstadisticas() {
     <h2>Gasto por año</h2><div class="card pad">${barChartYears(porAnio)}<div id="year-selection"></div></div>
     <h2>Gasto por taller</h2><div class="card pad bars">${tl.map(t => `<button class="b stat-select" data-workshop="${esc(t.key)}"><div class="n">${esc(t.n)}</div><div class="track"><div class="fill" style="width:${(t.v / tmax * 100).toFixed(1)}%"></div></div><div class="num">${eur0(t.v)}</div></button>`).join('')}
       <div id="workshop-selection"></div><div class="legend">Los talleres se agrupan por su nombre tal como está escrito.</div></div>
+    <h2>Gasto por categoría</h2><div class="card pad bars">${cats.map(c => `<div class="b"><div class="n" title="${esc(c.label)}">${esc(c.label)}</div><div class="track"><div class="fill" style="width:${(Math.abs(c.amount)/cmax*100).toFixed(1)}%"></div></div><div class="num">${eur(c.amount)}</div></div>`).join('') || '<div class="sub">Sin importes registrados</div>'}<div class="legend">Solo se asignan importes conocidos. En intervenciones con trabajos, el resto queda sin desglosar. El total de cada factura se cuenta una sola vez.</div></div>
     <h2>Evolución del kilometraje</h2><div class="card pad">${kmChart(k.conKm)}<div class="legend">Solo lecturas reales (${k.conKm.length} en total, ${manualKm().length} manuales).</div></div>`;
   bindStats(porAnio,tl);
 }
@@ -815,6 +934,7 @@ async function readZip(fileOrBlob) {
   }
   if(!Array.isArray(data.intervenciones)||!Array.isArray(data.documentos)||!Array.isArray(data.vehiculos))return {zip,manifest,data,errores:[...errores,'Estructura de copia inválida']};
   const ids = new Set(data.intervenciones.map(i => i.id));
+  for (const i of data.intervenciones) if (Object.prototype.hasOwnProperty.call(i,'trabajos')) { const error = validateWorks(i.trabajos, i.importe); if (error) errores.push('Desglose de intervención no válido: ' + error); }
   if ((data.schema_version||1)>=2) {
     const vehicleIds=new Set(data.vehiculos.map(v=>v.id));
     if(ids.size!==data.intervenciones.length||vehicleIds.size!==data.vehiculos.length||data.intervenciones.some(i=>!vehicleIds.has(i.vehiculo_id)))errores.push('Intervenciones o vehículos inconsistentes');
